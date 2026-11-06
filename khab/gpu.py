@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 
-import glob
+import os
 import logging
-import pynvml
 
 from dataclasses import dataclass, field
 from typing import Optional
 from device import Device
 
 log = logging.getLogger(__name__)
+
+# optional: without pynvml there is no GPU detection
+try:
+    import pynvml
+except ImportError:
+    pynvml = None
 
 
 @dataclass
@@ -23,26 +28,36 @@ class GPU(Device):
         return raw.replace(' ', '_')
 
     def __post_init__(self):
+        if pynvml is None:
+            log.info("pynvml not installed, no GPU detection")
+            return
+
+        # no driver is a normal CPU-only host, not a failure
         try:
             pynvml.nvmlInit()
-            self.count = pynvml.nvmlDeviceGetCount()
+        except (pynvml.NVMLError_LibraryNotFound, pynvml.NVMLError_DriverNotLoaded):
+            log.info("No NVIDIA driver, no GPU detection")
+            return
 
+        try:
+            visible = self._visible(pynvml.nvmlDeviceGetCount())
+
+            # index is the CUDA device number, as the application sees it
+            for i, h in enumerate(visible):
+                raw_name = pynvml.nvmlDeviceGetName(h)
+                raw_uuid = pynvml.nvmlDeviceGetUUID(h)
+
+                self.devices.append({
+                    'index': i,
+                    'name': raw_name.decode() if isinstance(raw_name, bytes) else raw_name,
+                    'uuid': raw_uuid.decode() if isinstance(raw_uuid, bytes) else raw_uuid,
+                    'memory': pynvml.nvmlDeviceGetMemoryInfo(h).total,
+                    'affinity': self._numa(h),
+                })
+
+            self.count = len(self.devices)
             if self.count > 0:
                 self.vendor = 'nvidia'
-                numa = self._topology()
-
-                for i in range(self.count):
-                    h = pynvml.nvmlDeviceGetHandleByIndex(i)
-                    raw_name = pynvml.nvmlDeviceGetName(h)
-                    raw_uuid = pynvml.nvmlDeviceGetUUID(h)
-
-                    self.devices.append({
-                        'index': i,
-                        'name': raw_name.decode() if isinstance(raw_name, bytes) else raw_name,
-                        'uuid': raw_uuid.decode() if isinstance(raw_uuid, bytes) else raw_uuid,
-                        'memory': pynvml.nvmlDeviceGetMemoryInfo(h).total,
-                        'affinity': numa[i] if i < len(numa) else None,
-                    })
         except Exception as e:
             log.warning("GPU detection failed: %s", e)
         finally:
@@ -51,27 +66,46 @@ class GPU(Device):
             except Exception:
                 pass
 
-    def _topology(self) -> list[int]:
-        """Return NUMA node per GPU via sysfs PCI bus ID."""
-        numa = []
-        for i in range(self.count):
-            try:
-                h = pynvml.nvmlDeviceGetHandleByIndex(i)
-                bus_id = pynvml.nvmlDeviceGetPciInfo(h).busId
-                bus_id = bus_id.decode() if isinstance(bus_id, bytes) else bus_id
-                bus_id_short = bus_id.split(':', 1)[-1].lower()
+    def _visible(self, total: int) -> list:
+        """Return NVML handles of the GPUs in CUDA_VISIBLE_DEVICES (index or UUID), in that order."""
+        handles = [pynvml.nvmlDeviceGetHandleByIndex(i) for i in range(total)]
 
-                matches = glob.glob(f"/sys/bus/pci/devices/*{bus_id_short}/numa_node")
-                if matches:
-                    with open(matches[0]) as f:
-                        numa.append(int(f.read().strip()))
-                else:
-                    log.warning("No sysfs numa_node found for GPU %d (bus %s)", i, bus_id_short)
-                    numa.append(None)
-            except Exception as e:
-                log.warning("NUMA detection failed for GPU %d: %s", i, e)
-                numa.append(None)
-        return numa
+        env = os.environ.get('CUDA_VISIBLE_DEVICES')
+        if env is None:
+            return handles
+
+        uuids = []
+        for h in handles:
+            raw_uuid = pynvml.nvmlDeviceGetUUID(h)
+            uuids.append(raw_uuid.decode() if isinstance(raw_uuid, bytes) else raw_uuid)
+
+        # CUDA stops at the first entry it cannot resolve
+        visible = []
+        for entry in env.split(','):
+            entry = entry.strip()
+            if entry.isdigit():
+                i = int(entry)
+                if i >= total:
+                    break
+                visible.append(handles[i])
+            else:
+                matches = [i for i, u in enumerate(uuids) if entry and u.startswith(entry)]
+                if len(matches) != 1:
+                    break
+                visible.append(handles[matches[0]])
+        return visible
+
+    def _numa(self, handle) -> Optional[int]:
+        """Return the NUMA node of the CPU closest to the GPU (lowest set bit of the NVML node mask)."""
+        try:
+            mask = pynvml.nvmlDeviceGetMemoryAffinity(handle, 4, pynvml.NVML_AFFINITY_SCOPE_NODE)
+            for word, bits in enumerate(mask):
+                for bit in range(64):
+                    if bits >> bit & 1:
+                        return word * 64 + bit
+        except Exception as e:
+            log.warning("NUMA detection failed: %s", e)
+        return None
 
     def memory(self, gpu_id: int = 0) -> Optional[int]:
         return self.devices[gpu_id]['memory'] if 0 <= gpu_id < self.count else None

@@ -25,22 +25,25 @@ class CPU(Device):
 
             self.name = info.get('brand_raw', self.name)
             self.vendor = info.get('vendor_id_raw', self.vendor)
-            self.cores = info.get('count', self.cores)
-            self.threads = os.cpu_count() or 0
         except Exception as e:
             log.warning("CPU info detection failed: %s", e)
+
+        # CPUs this process may run on (Slurm cgroup, taskset), not the whole node
+        self.threads = len(os.sched_getaffinity(0))
 
         try:
             topo = self._topology()
             self.sockets = topo['sockets']
             self.numa = topo['numa']
+            self.cores = self.threads // topo['smt']
         except Exception as e:
             log.warning("CPU topology detection failed: %s", e)
 
     def _topology(self) -> dict:
         numa = 0
         sockets = 0
-        
+        smt = 1
+
         out = subprocess.run(['lscpu'], capture_output=True, text=True).stdout
 
         for line in out.splitlines():
@@ -48,8 +51,10 @@ class CPU(Device):
                 sockets = int(line.split(':')[1].strip())
             elif 'NUMA node(s):' in line:
                 numa = int(line.split(':')[1].strip())
+            elif 'Thread(s) per core:' in line:
+                smt = int(line.split(':')[1].strip())
 
-        return {'sockets': sockets, 'numa': numa}
+        return {'sockets': sockets, 'numa': numa, 'smt': smt}
 
     def info(self) -> None:
         log.info(
