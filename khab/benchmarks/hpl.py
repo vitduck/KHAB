@@ -5,6 +5,7 @@ import datetime
 import math
 import os
 import re
+import shutil
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -89,7 +90,7 @@ class CpuHPL(Backend):
             raise ValueError("CpuHPL requires bin= path to the xhpl binary")
 
     def hpl_cmd(self, spec: HplSpec, dat_path: str) -> list[list[str]]:
-        # TODO: pass --dat dat_path once CpuHPL supports it
+        # netlib xhpl takes no dat argument; HplConfig._pre_run copies it to ./HPL.dat
         return [[self.bin]]
 
     def _build_blocksize(self) -> int:
@@ -239,7 +240,7 @@ class HplLauncher(Launcher):
         """Write HPL.dat to outdir with the same stem as the output file.
 
         Returns the dat path so build_cmd can forward it to hpl_cmd.
-        CpuHPL still writes HPL.dat in the working directory (deferred).
+        For CpuHPL, HplConfig._pre_run copies it to ./HPL.dat before each run.
         """
         cfg      = self._config
         out_path = cfg._output_path(spec, 1, cfg.rundir)                    # stem only -- repeat index irrelevant
@@ -287,13 +288,13 @@ Innovative Computing Laboratory
 # Helpers -- pure functions, no class state
 # ---------------------------------------------------------------------------
 
-def _build_grid(nnodes: int, ngpus: int) -> tuple[int, int]:
-    """Return the most-square (P, Q) grid with P >= Q for GPU runs."""
-    n = nnodes * ngpus
+def _build_grid(nranks: int, gpu: bool) -> tuple[int, int]:
+    """Return the most-square (P, Q) grid over all ranks: P >= Q for GPU runs, P <= Q for CPU runs."""
+    n = nranks
     factors = [(i, n // i) for i in range(1, int(math.sqrt(n)) + 1) if n % i == 0]
     p, q = min(factors, key=lambda x: abs(x[0] - x[1]))
-    # P >= Q convention for GPU layouts
-    if p < q:
+    # P >= Q convention for GPU layouts, P <= Q for CPU
+    if gpu and p < q:
         p, q = q, p
     return (p, q)
 
@@ -333,13 +334,15 @@ def _parse_mem(mem: str, mem_per_gpu: int) -> tuple[int, float]:
 class HplConfig(BmtConfig):
     """HPL benchmark configuration.
 
-    Outer sweep axes (one mpirun per combination):
-        nnodes x zip(ntasks, ngpus)
+    Sweep axes (one HPL.dat and one mpirun per combination):
+        nnodes x ntasks x ngpus x nthreads x nb x sizes|mem x grids x bcast
 
-    Inner sweep axes (encoded in HPL.dat, one output file per outer point):
-        blocksize x grid x bcast
+    GPU runs keep only ntasks == ngpus. CPU runs with nthreads=0 (default)
+    fill the node with cores // ntasks threads per rank; points with
+    ntasks x nthreads above the cores are skipped (sweep.log).
 
-    N is computed per outer point from nnodes x ngpus x GPU memory.
+    N comes from sizes, or for GPU runs from nnodes x ngpus x GPU memory.
+    P x Q comes from grids, or is the most-square grid over nnodes x ntasks.
 
     The binary or container image path is owned by the Backend (backend.bin),
     not by HplConfig directly. HplConfig.bin is left empty and unused.
@@ -349,7 +352,7 @@ class HplConfig(BmtConfig):
     >>> config = HplConfig(
     ...     outdir='./output',
     ...     nnodes=[1, 2],
-    ...     ntasks=[4, 8],            # zipped with ngpus
+    ...     ntasks=[4, 8],            # pairs with ntasks != ngpus are skipped
     ...     ngpus=[4, 8],
     ...     mem='80%',                # required: one of mem or sizes
     ...     launcher=HplLauncher(
@@ -372,15 +375,29 @@ class HplConfig(BmtConfig):
     ...     ),
     ... )
 
-    Example -- CPU run
-    -----------------
+    Example -- CPU run, ranks x threads filling the node
+    ---------------------------------------------------
     >>> config = HplConfig(
     ...     outdir='./output',
     ...     nnodes=1,
-    ...     ntasks=64,
-    ...     mem='80%',                # required: one of mem or sizes
+    ...     ntasks=[4, 16, 288],      # nthreads = cores // ntasks
+    ...     sizes=20000,
     ...     launcher=HplLauncher(
-    ...         mpi=OpenMPI(hostlist=['node1']),
+    ...         mpi=Slurm(),
+    ...         backend=CpuHPL(bin='/opt/hpl/bin/xhpl'),
+    ...     ),
+    ... )
+
+    Example -- CPU run, fixed ranks, thread scan
+    --------------------------------------------
+    >>> config = HplConfig(
+    ...     outdir='./output',
+    ...     nnodes=1,
+    ...     ntasks=16,
+    ...     nthreads=[1, 2, 4],
+    ...     sizes=20000,
+    ...     launcher=HplLauncher(
+    ...         mpi=Slurm(distribution='block:cyclic'),   # spread ranks over sockets
     ...         backend=CpuHPL(bin='/opt/hpl/bin/xhpl'),
     ...     ),
     ... )
@@ -405,9 +422,10 @@ class HplConfig(BmtConfig):
     sizes: int | list[int] | None = field(default=None)
 
     spec_cls: ClassVar[type] = HplSpec
-    # one rank per GPU: ntasks moves with ngpus; N comes from sizes or mem,
-    # P x Q from grids (None -> most-square grid), see _derive
-    sweep: ClassVar[list] = ['nnodes', ('ntasks', 'ngpus'), 'nb', 'sizes', 'mem', 'grids', 'bcast']
+    # independent axes; GPU runs keep ntasks == ngpus (_guard), CPU runs with
+    # nthreads 0 fill the node (cores // ntasks); N comes from sizes or mem,
+    # P x Q from grids (None -> most-square grid over all ranks), see _derive
+    sweep: ClassVar[list] = ['nnodes', 'ntasks', 'ngpus', 'nthreads', 'nb', 'sizes', 'mem', 'grids', 'bcast']
 
     # Inner sweep -- all accept scalar or list
     nb: int | list[int] = field(default=None)           # None -> from backend
@@ -465,10 +483,14 @@ class HplConfig(BmtConfig):
         self.launcher.backend._validate_config()
 
     def _derive(self, point: dict) -> None:
-        """N from sizes or from mem, P x Q from grids or the most-square grid.
+        """Threads per rank, N from sizes or from mem, P x Q from grids or the most-square grid.
 
-        One HPL.dat is written per spec -- single WC result line per output file.
+        One HPL.dat is written per spec -- single WR/WC result line per output file.
         """
+        cpu_run = isinstance(self.launcher.backend, CpuHPL)
+        if cpu_run and not point['nthreads']:
+            point['nthreads'] = max(1, self._cpu.cores // point['ntasks'])
+
         if point['sizes'] is not None:
             point['n'] = point['sizes']
         else:
@@ -479,12 +501,17 @@ class HplConfig(BmtConfig):
         if point['grids'] is not None:
             point['p'], point['q'] = point['grids']
         else:
-            point['p'], point['q'] = _build_grid(point['nnodes'], point['ngpus'])
+            point['p'], point['q'] = _build_grid(point['nnodes'] * point['ntasks'], not cpu_run)
 
     def _guard(self, point: dict) -> str:
         if isinstance(self.launcher.backend, (NvidiaLegacy, Nvidia)):
             if point['ntasks'] != point['ngpus']:
                 return 'HPL GPU run needs ntasks == ngpus per node'
+        if isinstance(self.launcher.backend, CpuHPL):
+            if point['ntasks'] * point['nthreads'] > self._cpu.cores:
+                return f'ntasks x nthreads exceeds {self._cpu.cores} cores per node'
+        if point['p'] * point['q'] != point['nnodes'] * point['ntasks']:
+            return 'P x Q must equal nnodes x ntasks'
         return ''
 
     def _validate(self, spec: HplSpec) -> None:
@@ -500,9 +527,9 @@ class HplConfig(BmtConfig):
             )
 
     def parse(self, output_path: str) -> dict[str, Any]:
-        """Parse the single WC result line from one HPL output file."""
+        """Parse the single WR/WC result line from one HPL output file."""
         pattern = (
-            r'WC\S*\s+'
+            r'W[RC]\S*\s+'
             r'(\d+)\s+'                    # N
             r'(\d+)\s+'                    # NB
             r'(\d+)\s+'                    # P
@@ -519,6 +546,26 @@ class HplConfig(BmtConfig):
         except FileNotFoundError:
             pass
         return {}
+
+    def validate(self, output_path: str) -> str:
+        """PASSED only if there are residual checks and every one says PASSED."""
+        checks = []
+        try:
+            with open(output_path) as fh:
+                for line in fh:
+                    if line.startswith('||Ax-b||'):
+                        checks.append('PASSED' in line)
+        except FileNotFoundError:
+            pass
+        if checks and all(checks):
+            return 'PASSED'
+        return 'FAILED'
+
+    def _pre_run(self, spec: HplSpec, n: int, output_path: str) -> None:
+        """netlib xhpl reads only ./HPL.dat: copy this spec's dat there."""
+        if isinstance(self.launcher.backend, CpuHPL):
+            dat_path = re.sub(r'\.out\.\d+$', '.dat', output_path)
+            shutil.copyfile(dat_path, 'HPL.dat')
 
     def _output_path(self, spec: HplSpec, n: int, outdir: str) -> str:
         tag = (
