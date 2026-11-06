@@ -94,8 +94,12 @@ def sys_cmd(cmd: Command, output: Optional[str] = None, env: Optional[dict[str, 
         raise
 
     if rc == 0:
+        # keep stderr only when something was written (warnings, srun --cpu-bind=verbose)
         if os.path.exists(stderr_tmp):
-            os.remove(stderr_tmp)
+            if os.path.getsize(stderr_tmp) > 0:
+                os.replace(stderr_tmp, stderr_path)
+            else:
+                os.remove(stderr_tmp)
     else:
         os.replace(stderr_tmp, stderr_path)
 
