@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import os
+import glob
 import logging
 import subprocess
 import cpuinfo
@@ -18,6 +19,7 @@ class CPU(Device):
     threads: int = 0
     sockets: int = 0
     numa: int = 0
+    memory: int = 0
 
     def __post_init__(self):
         try:
@@ -39,6 +41,24 @@ class CPU(Device):
         except Exception as e:
             log.warning("CPU topology detection failed: %s", e)
 
+        # memory in bytes of the NUMA nodes with CPUs (GH200 HBM nodes have none)
+        try:
+            self.memory = self._meminfo()
+        except Exception as e:
+            log.warning("CPU memory detection failed: %s", e)
+
+    def _meminfo(self) -> int:
+        total = 0
+        for node in glob.glob('/sys/devices/system/node/node[0-9]*'):
+            with open(os.path.join(node, 'cpulist')) as f:
+                if not f.read().strip():
+                    continue
+            with open(os.path.join(node, 'meminfo')) as f:
+                for line in f:
+                    if 'MemTotal:' in line:
+                        total += int(line.split()[3]) * 1024
+        return total
+
     def _topology(self) -> dict:
         numa = 0
         sockets = 0
@@ -58,6 +78,7 @@ class CPU(Device):
 
     def info(self) -> None:
         log.info(
-            "CPU: %s / Vendor: %s / Cores: %d / Threads: %d / Sockets: %d / NUMA: %d",
-            self.name, self.vendor, self.cores, self.threads, self.sockets, self.numa
+            "CPU: %s / Vendor: %s / Cores: %d / Threads: %d / Sockets: %d / NUMA: %d / Memory: %d GB",
+            self.name, self.vendor, self.cores, self.threads, self.sockets, self.numa,
+            int(self.memory / 1024**3)
         )

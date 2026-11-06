@@ -299,20 +299,20 @@ def _build_grid(nranks: int, gpu: bool) -> tuple[int, int]:
     return (p, q)
 
 
-def _build_size(nnodes: int, ngpus: int, blocksize: int,
-                mem_per_gpu: int, mem_frac: float) -> int:
-    """Compute N from total GPU memory across all ranks."""
-    total = mem_frac * mem_per_gpu * nnodes * ngpus
+def _build_size(nnodes: int, units: int, blocksize: int,
+                mem_per_unit: int, mem_frac: float) -> int:
+    """Compute N from total memory: units per node are GPUs, or 1 (node memory) for CPU runs."""
+    total = mem_frac * mem_per_unit * nnodes * units
     n = int((total / 8.0) ** 0.5)
     # Round down to nearest multiple of blocksize
     return (n // blocksize) * blocksize
 
 
-def _parse_mem(mem: str, mem_per_gpu: int) -> tuple[int, float]:
-    """Return (mem_per_gpu_bytes, fraction) from a mem spec like '80%' or '32GiB'."""
+def _parse_mem(mem: str, mem_per_unit: int) -> tuple[int, float]:
+    """Return (mem_per_unit_bytes, fraction) from a mem spec like '80%' or '32GiB'."""
     if mem.endswith('%'):
         frac = float(mem.rstrip('%')) / 100.0
-        return mem_per_gpu, frac
+        return mem_per_unit, frac
 
     match = re.match(r'([\d.]+)\s*(GiB|GB|MiB|MB)', mem, re.IGNORECASE)
     if not match:
@@ -321,9 +321,9 @@ def _parse_mem(mem: str, mem_per_gpu: int) -> tuple[int, float]:
     value, unit = float(match.group(1)), match.group(2).upper()
     multipliers = {'GIB': 1024**3, 'GB': 1000**3, 'MIB': 1024**2, 'MB': 1000**2}
     fixed_bytes = int(value * multipliers[unit])
-    # Express as fraction of one GPU's memory so _build_size stays uniform
-    frac = fixed_bytes / mem_per_gpu if mem_per_gpu else 1.0
-    return mem_per_gpu, frac
+    # Express as fraction of one unit's memory so _build_size stays uniform
+    frac = fixed_bytes / mem_per_unit if mem_per_unit else 1.0
+    return mem_per_unit, frac
 
 
 # ---------------------------------------------------------------------------
@@ -341,7 +341,9 @@ class HplConfig(BmtConfig):
     fill the node with cores // ntasks threads per rank; points with
     ntasks x nthreads above the cores are skipped (sweep.log).
 
-    N comes from sizes, or for GPU runs from nnodes x ngpus x GPU memory.
+    N comes from sizes, or from mem: nnodes x ngpus x GPU memory for GPU runs,
+    nnodes x memory of the NUMA nodes with CPUs for CPU runs. Points with N = 0
+    are skipped.
     P x Q comes from grids, or is the most-square grid over nnodes x ntasks.
 
     The binary or container image path is owned by the Backend (backend.bin),
@@ -415,7 +417,8 @@ class HplConfig(BmtConfig):
     outdir: str = field(default='./output')
 
     # Exactly one of mem or sizes must be supplied -- they are mutually exclusive.
-    # mem  -- fraction or absolute memory per GPU driving N; supports list for sweep
+    # mem  -- fraction or absolute memory per GPU (per node for CPU runs) driving N;
+    #         supports list for sweep
     #         e.g. '80%', '32GiB', or ['60%', '80%']
     # sizes -- explicit N value(s); e.g. 130944 or [65536, 130944]
     mem:   str | list[str] | None = field(default=None)
@@ -494,9 +497,12 @@ class HplConfig(BmtConfig):
         if point['sizes'] is not None:
             point['n'] = point['sizes']
         else:
-            mem_per_gpu = self._gpu.memory(0) or 0
-            frac = _parse_mem(point['mem'], mem_per_gpu)[1]
-            point['n'] = _build_size(point['nnodes'], point['ngpus'], point['nb'], mem_per_gpu, frac)
+            if cpu_run:
+                mem_per_unit, units = self._cpu.memory, 1
+            else:
+                mem_per_unit, units = self._gpu.memory(0) or 0, point['ngpus']
+            frac = _parse_mem(point['mem'], mem_per_unit)[1]
+            point['n'] = _build_size(point['nnodes'], units, point['nb'], mem_per_unit, frac)
 
         if point['grids'] is not None:
             point['p'], point['q'] = point['grids']
@@ -512,6 +518,8 @@ class HplConfig(BmtConfig):
                 return f'ntasks x nthreads exceeds {self._cpu.cores} cores per node'
         if point['p'] * point['q'] != point['nnodes'] * point['ntasks']:
             return 'P x Q must equal nnodes x ntasks'
+        if point['n'] <= 0:
+            return 'N is 0 (no memory detected for mem=)'
         return ''
 
     def _validate(self, spec: HplSpec) -> None:
