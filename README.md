@@ -10,9 +10,9 @@ List of supported benchmark
 | ------------- | ----------------------------------| ------------------------------------------------------------------------------------------------ |
 | STREAM        | CPU memory bandwidth              | `nthreads`, `place`, `bind`                                                                      |
 | BabelStream   | GPU memory bandwidth              | `device`, `size`, `ntimes`                                                                       |
-| HPL           | Dense linear algebra              | `nnodes`, `ntasks`,`ngpus`, `sizes`, `blocksizes`, `mem`, `broadcast`                            |
-| TensorFlow2   | Training throughput               | `nnodes`, `ntasks`,`ngpus`,`nthreads`, `models`, `batch_sizes`                                   |
-| VASP          | Mterials science                  | `nnodes`, `ntasks`,`ngpus`,`ntasks`,`ngpus`, `ncores`, `kpars`, `nsims`                          |
+| HPL           | Dense linear algebra              | `nnodes`, `ntasks`,`ngpus`, `sizes`, `nb`, `mem`, `grids`, `bcast`                               |
+| TensorFlow2   | Training throughput               | `nnodes`, `ntasks`,`ngpus`,`nthreads`, `model`, `batch_size`                                     |
+| VASP          | Mterials science                  | `nnodes`, `ntasks`,`ngpus`,`nthreads`, `ncore`, `kpar`, `nsim`                                   |
 | TensorRT-LLM  | LLM inference throughput/latency  | `sharding` (`nnodes`,`pp`,`pt`), `max_batch_sizes`, `max_num_tokens`, `workloads`, `concurrency` |
 
 ## Architecture 
@@ -158,9 +158,9 @@ report(results)
 
 - `nnodes` / `ntasks` / `ngpus`: MPI parametes  
 - `sizes`: problem size N 
-- `blocksizes`: tile size for the distributed matrix, affecting cache reuse and communication granularity. Optimal value is hardware-dependent
+- `nb`: tile size for the distributed matrix, affecting cache reuse and communication granularity. Optimal value is hardware-dependent
 - `mem`: memory fraction used to auto-derive N when `sizes` isn't given directly
-- `broadcast`: MPI algorithm for panel broadcast
+- `bcast`: MPI algorithm for panel broadcast
 
 The two NVIDIA backends target different container generations and GPUs.
 
@@ -179,7 +179,7 @@ Block size (NB) defaults are auto-selected per backend and, for `Nvidia`, per GP
 | `Nvidia` | H100 / H200 / GH200 | 1024 |
 | `Nvidia` | other | 256 |
 
-`blocksizes` stays sweepable; these are just the framework's starting point, override with an explicit value or list to tune further.
+`nb` stays sweepable; these are just the framework's starting point, override with an explicit value or list to tune further.
 
 ```python
 #!/usr/bin/env python
@@ -218,14 +218,14 @@ report(results)
 
 - `nnodes` / `ntasks` / `ngpus`: MPI parametes  
 - `nthreads`: CPU threads feeding the data pipeline; too few can leave the GPU data-starved
-- `models`: which CNN architecture to benchmark
-- `batch_sizes`: images per GPU per step; larger batches raise GPU utilization up to memory limits
+- `model`: which CNN architecture to benchmark
+- `batch_size`: images per GPU per step; larger batches raise GPU utilization up to memory limits
 
 The benchmark requires a specific combination: 
 - Tensorflow Singularity container:  `nvcr.io/nvidia/tensorflow:23.07-tf2-py3`
 - `tf_cnn_benchmark` commit: `c8e97df0d4d3d0c1020b98391c526df12371fc30`
 
-Default batch size is auto-selected per detected GPU when `batch_sizes` is left at `0`.
+Default batch size is auto-selected per detected GPU when `batch_size` is left at `0`.
 
 | GPU | Default batch size |
 |---|---|
@@ -271,9 +271,9 @@ report(results)
 `VaspConfig` runs VASP with `ntasks`/`ngpus` zipped together, writing `NCORE`/`KPAR`/`NSIM` into `INCAR` before each run.
 
 - `ntasks` / `ngpus`: MPI rank and GPU count (zipped together), e.g. one gpu per rank. 
-- `ncores` (NCORE): cores grouped per orbital. For GPU, `NCORE=1` is automatically enforced. 
-- `kpars` (KPAR): k-point groups run in parallel; higher KPAR reduces communication at the cost of duplicated memory
-- `nsims` (NSIM): bands optimized simultaneously in RMM-DIIS
+- `ncore` (NCORE): cores grouped per orbital. For GPU, `NCORE=1` is automatically enforced. 
+- `kpar` (KPAR): k-point groups run in parallel; higher KPAR reduces communication at the cost of duplicated memory
+- `nsim` (NSIM): bands optimized simultaneously in RMM-DIIS
 
 ```python
 #!/usr/bin/env python
@@ -294,8 +294,8 @@ cfg = VaspConfig(
     nnodes = 1,
     ntasks = [1, 2, 4, 8],
     ngpus = [1, 2, 4, 8],
-    ncores = 1,
-    kpars = 1,
+    ncore = 1,
+    kpar = 1,
     launcher=VaspLauncher(
         mpi=OpenMPI(),
     ),

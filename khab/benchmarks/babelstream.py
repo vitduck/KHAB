@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 
-import itertools
 import logging
 import os
 
@@ -41,6 +40,8 @@ class BabelStreamLauncher(Launcher):
 @dataclass
 class BabelStreamConfig(BmtConfig):
     name: ClassVar[str] = 'BABELSTREAM'
+    spec_cls: ClassVar[type] = BabelStreamSpec
+    sweep: ClassVar[list] = ['nnodes', 'ntasks', 'ngpus', 'nthreads', 'device', 'size', 'ntimes']
     key_headers: list = field(default_factory=lambda: ['model', 'device', 'size', 'ntimes'])
     metric_headers: list = field(default_factory=lambda: [
         'copy (GB/s)', 'mul (GB/s)', 'add (GB/s)', 'triad (GB/s)', 'dot (GB/s)',
@@ -68,29 +69,6 @@ class BabelStreamConfig(BmtConfig):
             raise ValueError(
                 f"Requested device {spec.device} but only {self._gpu.count} GPUs available"
             )
-
-    def __iter__(self):
-        for nnodes, ntasks, ngpus, nthreads, device, size, ntimes in itertools.product(
-            _as_list(self.nnodes),
-            _as_list(self.ntasks),
-            _as_list(self.ngpus),
-            _as_list(self.nthreads),
-            _as_list(self.device),
-            _as_list(self.size),
-            _as_list(self.ntimes),
-        ):
-            spec = BabelStreamSpec(
-                nnodes=nnodes,
-                ntasks=ntasks,
-                ngpus=ngpus,
-                nthreads=nthreads,
-                model=self.model,
-                device=device,
-                size=size,
-                ntimes=ntimes,
-            )
-            self._validate(spec)
-            yield spec
 
     def _output_path(self, spec: BabelStreamSpec, n: int, outdir: str) -> str:
         model = self.model.upper() if self.model else self._gpu.name.upper()

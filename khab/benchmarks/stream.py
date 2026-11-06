@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 
-import itertools
 import os
 
 from dataclasses import dataclass, field
@@ -26,6 +25,8 @@ class StreamLauncher(Launcher):
 @dataclass
 class StreamConfig(BmtConfig):
     name: ClassVar[str] = "STREAM"
+    spec_cls: ClassVar[type] = StreamSpec
+    sweep: ClassVar[list] = ['nnodes', 'ntasks', 'place', 'bind', 'nthreads']
     key_headers: list = field(default_factory=lambda: ["omp", "place", "bind", "nthreads"])
     metric_headers: list = field(default_factory=lambda: ["copy (GB/s)", "scale (GB/s)", "add (GB/s)", "triad (GB/s)"])
 
@@ -55,27 +56,13 @@ class StreamConfig(BmtConfig):
     def _validate(self, spec: RunSpec) -> None:
         pass
 
-    def __iter__(self):
-        for nnodes, ntasks, ngpus, place, bind, nthreads in itertools.product(
-            _as_list(self.nnodes),
-            _as_list(self.ntasks),
-            _as_list(self.ngpus),
-            _as_list(self.place),
-            _as_list(self.bind),
-            _as_list(self.nthreads),
-        ):
-            omp = type(self.omp)(place=place, bind=bind)
-            spec = StreamSpec(
-                nnodes=nnodes,
-                ntasks=ntasks,
-                ngpus=ngpus,
-                nthreads=nthreads,
-                omp=omp.name,
-                place=omp.place,
-                bind=omp.bind,
-                extra_env=omp.env(),
-            )
-            yield spec
+    def _derive(self, point: dict) -> None:
+        # affinity maps place/bind to its own names and env
+        omp = type(self.omp)(place=point['place'], bind=point['bind'])
+        point['omp'] = omp.name
+        point['place'] = omp.place
+        point['bind'] = omp.bind
+        point['extra_env'] = omp.env()
 
     def _output_path(self, spec: StreamSpec, n: int, outdir: str) -> str:
         tag = f"{self.name}-{self._node(spec)}-place_{spec.place}-bind_{spec.bind}-omp_{spec.nthreads}"

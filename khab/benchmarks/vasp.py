@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 
-import itertools
 import os
 import re
 
@@ -111,50 +110,25 @@ class VaspConfig(BmtConfig):
 
     launcher: VaspLauncher = field(default_factory=VaspLauncher)
 
-    # Parameter spaces — plural, sweepable
-    ncores: int | list[int] = 1
-    kpars: int | list[int] = 1
-    nsims: int | list[int] = 4
+    spec_cls: ClassVar[type] = VaspSpec
+    # one rank per GPU: ntasks moves with ngpus
+    sweep: ClassVar[list] = ['nnodes', ('ntasks', 'ngpus'), 'nthreads', 'ncore', 'kpar', 'nsim']
+
+    ncore: int | list[int] = 1
+    kpar: int | list[int] = 1
+    nsim: int | list[int] = 4
 
     def __post_init__(self):
         super().__post_init__()
         self.variant = 'GPU' if any(n > 0 for n in _as_list(self.ngpus)) else 'CPU'
         self._incar = INCARHandler()
 
-    def _validate_config(self) -> None:
-        ntasks = _as_list(self.ntasks)
-        ngpus  = _as_list(self.ngpus)
-        if len(ntasks) != len(ngpus):
-            raise ValueError(
-                f"ntasks and ngpus must have the same length "
-                f"(got {len(ntasks)} vs {len(ngpus)}) -- they are zipped, not crossed"
-            )
-
-    def __iter__(self):
-        tasks_gpus = zip(_as_list(self.ntasks), _as_list(self.ngpus))
-        for nnodes, (ntasks, ngpus), nthreads, ncore, kpar, nsim in itertools.product(
-            _as_list(self.nnodes),
-            tasks_gpus,
-            _as_list(self.nthreads),
-            _as_list(self.ncores),
-            _as_list(self.kpars),
-            _as_list(self.nsims),
-        ):
-            if ngpus > 0 and kpar > ngpus:
-                continue
-
-            spec = VaspSpec(
-                nnodes=nnodes,
-                ntasks=ntasks,
-                ngpus=ngpus,
-                nthreads=nthreads,
-                ncore=ncore,
-                kpar=kpar,
-                nsim=nsim,
-            )
-            self._validate(spec)
-
-            yield spec
+    def _guard(self, point: dict) -> str:
+        if point['ngpus'] > 0 and point['ntasks'] != point['ngpus']:
+            return 'GPU run needs ntasks == ngpus'
+        if point['ngpus'] > 0 and point['kpar'] > point['ngpus']:
+            return 'KPAR larger than ngpus'
+        return ''
 
     def _output_path(self, spec: VaspSpec, n: int, outdir: str) -> str:
         tag = (

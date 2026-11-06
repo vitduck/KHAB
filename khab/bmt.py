@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import itertools
 import os
@@ -36,6 +37,9 @@ def _as_list(v: Any) -> list:
     """
     return v if isinstance(v, list) else [v]
 
+def _fmt_point(point: dict) -> str:
+    return ' '.join(f'{key}={value}' for key, value in point.items() if key != 'extra_env' and value is not None)
+
 @dataclass(frozen=True)
 class RunSpec:
     nnodes: int = 1
@@ -67,6 +71,12 @@ class BmtConfig:
     name: ClassVar[str] = 'KHIB'
     version: ClassVar[str] = '0.6'
 
+    # spec built for each sweep point
+    spec_cls: ClassVar[type] = RunSpec
+    # sweep entries, outermost first: a name is an independent axis,
+    # a tuple of names is a tied group (zipped, same length)
+    sweep: ClassVar[list] = ['nnodes', 'ntasks', 'ngpus', 'nthreads']
+
     bin: str
     outdir: str
     variant: str = ''
@@ -87,6 +97,9 @@ class BmtConfig:
 
     # outdir/<YYYYmmdd_HHMMSS>: one per config, so a rerun never mixes with old files
     rundir: str = field(init=False, default='', repr=False)
+
+    # (point, reason) for sweep points rejected by _guard, set by __iter__
+    skipped: list = field(init=False, default_factory=list, repr=False)
 
     def __post_init__(self):
         self._cpu = CPU()
@@ -123,16 +136,74 @@ class BmtConfig:
     def _resolve_defaults(self) -> None:
         pass
 
+    def _axis(self, entry: str | tuple) -> list[dict]:
+        """One sweep entry as a list of partial points.
+
+        A name reads the config field of that name (scalar or list); a field
+        holding a list of dicts gives one point per dict. A tuple of names is
+        a tied group: the fields are zipped and must have the same length.
+        """
+        if isinstance(entry, tuple):
+            cols = [_as_list(getattr(self, name)) for name in entry]
+            if len({len(col) for col in cols}) != 1:
+                lens = ', '.join(f'{name}={len(col)}' for name, col in zip(entry, cols))
+                raise ValueError(f"tied fields {entry} need the same length ({lens})")
+            return [dict(zip(entry, row)) for row in zip(*cols)]
+
+        values = _as_list(getattr(self, entry))
+        if values and isinstance(values[0], dict):
+            return [dict(value) for value in values]
+        return [{entry: value} for value in values]
+
+    def _derive(self, point: dict) -> None:
+        """Fill computed fields of a sweep point in place. Override in subclasses."""
+
+    def _guard(self, point: dict) -> str:
+        """Return why a sweep point is an invalid configuration, or '' if valid.
+
+        Invalid points are left out of the sweep and listed in sweep.log.
+        Override in subclasses (e.g. VASP KPAR > number of GPUs).
+        """
+        return ''
+
     def __iter__(self) -> Iterator[RunSpec]:
-        for nnodes, ntasks, ngpus, nthreads in itertools.product(
-            _as_list(self.nnodes),
-            _as_list(self.ntasks),
-            _as_list(self.ngpus),
-            _as_list(self.nthreads),
-        ):
-            spec = RunSpec(nnodes=nnodes, ntasks=ntasks, ngpus=ngpus, nthreads=nthreads)
+        """Sweep points as specs: product of the `sweep` entries, outermost first.
+
+        Each point goes through _derive, then _guard; spec fields that are not
+        swept take the config field of the same name. Points rejected by
+        _guard are kept in self.skipped with their reason.
+        """
+        names = [f.name for f in dataclasses.fields(self.spec_cls)]
+        self.skipped = []
+        for parts in itertools.product(*(self._axis(entry) for entry in self.sweep)):
+            point = {}
+            for part in parts:
+                point.update(part)
+            self._derive(point)
+
+            reason = self._guard(point)
+            if reason:
+                self.skipped.append((point, reason))
+                continue
+
+            for name in names:
+                if name not in point and hasattr(self, name):
+                    point[name] = getattr(self, name)
+            spec = self.spec_cls(**{key: value for key, value in point.items() if key in names})
             self._validate(spec)
             yield spec
+
+    def preview(self) -> None:
+        """Print the sweep points and the skipped ones without running anything."""
+        specs = list(self)
+        names = [f.name for f in dataclasses.fields(self.spec_cls) if f.name != 'extra_env']
+        rows = [names] + [[str(getattr(spec, name)) for name in names] for spec in specs]
+        widths = [max(len(row[i]) for row in rows) for i in range(len(names))]
+        for row in rows:
+            print('  '.join(f'{value:>{width}}' for value, width in zip(row, widths)))
+        print(f'{len(specs)} runs, {len(self.skipped)} skipped')
+        for point, reason in self.skipped:
+            print(f'skipped {_fmt_point(point)}: {reason}')
 
     def _validate(self, spec: RunSpec) -> None:
         if spec.ngpus > self._gpu.count:
@@ -317,6 +388,13 @@ def benchmark(config: BmtConfig, repeats: int = 1, desc: str = None, stop_on_err
         raise PermissionError(f"Output directory not writable: {outdir}")
 
     config.to_yaml(os.path.join(outdir, 'config.yaml'))
+
+    # invalid configurations are left out of the sweep, not fatal
+    if config.skipped:
+        with open(os.path.join(outdir, 'sweep.log'), 'w') as fh:
+            for point, reason in config.skipped:
+                fh.write(f'skipped {_fmt_point(point)}: {reason}\n')
+        _console.print(f'{len(config.skipped)} sweep points skipped, see {os.path.join(outdir, "sweep.log")}')
 
     if desc is None:
         desc = f'{config.name} ({config.variant})' if config.variant else config.name

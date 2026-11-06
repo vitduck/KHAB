@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 
-import itertools
 import logging
 import os
 import re
@@ -9,7 +8,7 @@ import subprocess
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
-from bmt import BmtConfig, RunSpec, _as_list
+from bmt import BmtConfig, RunSpec
 from launcher import Launcher
 from mpi import MPI, OpenMPI
 
@@ -178,20 +177,24 @@ class TensorFlow2Config(BmtConfig):
 
     launcher: TensorFlow2Launcher = field(default_factory=TensorFlow2Launcher)
 
-    # Parameter spaces — plural, sweepable
-    models: str | list[str] = 'resnet50'
-    batch_sizes: int | list[int] = 0   # 0 → auto per GPU type
+    spec_cls: ClassVar[type] = TensorFlow2Spec
+    # one rank per GPU: ntasks moves with ngpus
+    sweep: ClassVar[list] = ['nnodes', ('ntasks', 'ngpus'), 'nthreads', 'model', 'batch_size']
+
+    model: str | list[str] = 'resnet50'
+    batch_size: int | list[int] = 0   # 0 → auto per GPU type
     tf_log_level: int = 3              # TF_CPP_MIN_LOG_LEVEL: 0=all 1=no INFO 2=no WARNING 3=no ERROR
 
     def _validate_bin(self) -> None:
         pass   # container-based — no bare binary
 
     def _validate_config(self) -> None:
-        if self.ntasks != self.ngpus:
-            raise ValueError(
-                f"ntasks ({self.ntasks}) must equal ngpus ({self.ngpus}) for TensorFlow2"
-            )
         self.launcher._validate()
+
+    def _guard(self, point: dict) -> str:
+        if point['ntasks'] != point['ngpus']:
+            return 'TensorFlow2 needs ntasks == ngpus'
+        return ''
 
     def _resolve_defaults(self) -> None:
         super()._resolve_defaults()
@@ -205,38 +208,14 @@ class TensorFlow2Config(BmtConfig):
         self.variant = os.path.basename(self.launcher.ngc).replace('.sif', '')
 
         # Auto batch_size per GPU type if not set
-        if not self.batch_sizes:
-            self.batch_sizes = self._auto_batch_size()
+        if not self.batch_size:
+            self.batch_size = self._auto_batch_size()
 
     def _auto_batch_size(self) -> int:
         m = re.search(r'(v100|a100|h100|h200)', self._gpu.name, re.IGNORECASE)
         if m:
             return _BATCH_DEFAULTS.get(m.group(1).lower(), 64)
         return 64
-
-    def __iter__(self):
-        for nnodes, ntasks, ngpus, nthreads, model, batch_size in itertools.product(
-            _as_list(self.nnodes),
-            _as_list(self.ntasks),
-            _as_list(self.ngpus),
-            _as_list(self.nthreads),
-            _as_list(self.models),
-            _as_list(self.batch_sizes),
-        ):
-            spec = TensorFlow2Spec(
-                nnodes=nnodes,
-                ntasks=ntasks,
-                ngpus=ngpus,
-                nthreads=nthreads,
-                model=model,
-                batch_size=batch_size,
-
-            )
-            self._validate(spec)
-            yield spec
-
-    def _validate(self, spec: TensorFlow2Spec) -> None:
-        super()._validate(spec)
 
     def _output_path(self, spec: TensorFlow2Spec, n: int, outdir: str) -> str:
         tag = (

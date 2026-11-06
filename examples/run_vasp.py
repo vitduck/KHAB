@@ -17,8 +17,8 @@ cfg = VaspConfig(
     nnodes = 1, 
     ntasks = [1, 2, 4, 8], 
     ngpus = [1, 2, 4, 8], 
-    ncores = 1, 
-    kpars = 1,
+    ncore = 1,
+    kpar = 1,
     launcher=VaspLauncher(
         mpi=OpenMPI(),
     ),

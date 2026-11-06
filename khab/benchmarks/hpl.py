@@ -404,10 +404,15 @@ class HplConfig(BmtConfig):
     mem:   str | list[str] | None = field(default=None)
     sizes: int | list[int] | None = field(default=None)
 
+    spec_cls: ClassVar[type] = HplSpec
+    # one rank per GPU: ntasks moves with ngpus; N comes from sizes or mem,
+    # P x Q from grids (None -> most-square grid), see _derive
+    sweep: ClassVar[list] = ['nnodes', ('ntasks', 'ngpus'), 'nb', 'sizes', 'mem', 'grids', 'bcast']
+
     # Inner sweep -- all accept scalar or list
-    blocksizes: int | list[int] = field(default=None)   # None -> from backend
+    nb: int | list[int] = field(default=None)           # None -> from backend
     grids: list[tuple[int, int]] = field(default=None)  # None -> auto per point
-    broadcast: int | list[int] = 1
+    bcast: int | list[int] = 1
 
     # Algorithm parameters (scalar only -- not swept by default)
     pmap:  int = 1
@@ -444,8 +449,8 @@ class HplConfig(BmtConfig):
         launcher._config = self
 
         # Blocksize default from backend if not user-supplied
-        if self.blocksizes is None:
-            self.blocksizes = backend._build_blocksize()
+        if self.nb is None:
+            self.nb = backend._build_blocksize()
 
 
     def _validate_bin(self) -> None:
@@ -459,41 +464,28 @@ class HplConfig(BmtConfig):
             raise ValueError("HplConfig: 'mem' and 'sizes' are mutually exclusive -- supply exactly one")
         self.launcher.backend._validate_config()
 
-    def __iter__(self):
-        """Full sweep: nnodes x zip(ntasks, ngpus) x blocksizes x sizes x grids x broadcast.
+    def _derive(self, point: dict) -> None:
+        """N from sizes or from mem, P x Q from grids or the most-square grid.
 
-        Each yielded HplSpec is a fully-specified single run point.
         One HPL.dat is written per spec -- single WC result line per output file.
         """
-        mem_per_gpu = self._gpu.memory(0) or 0
+        if point['sizes'] is not None:
+            point['n'] = point['sizes']
+        else:
+            mem_per_gpu = self._gpu.memory(0) or 0
+            frac = _parse_mem(point['mem'], mem_per_gpu)[1]
+            point['n'] = _build_size(point['nnodes'], point['ngpus'], point['nb'], mem_per_gpu, frac)
 
-        for nnodes in _as_list(self.nnodes):
-            for ntasks, ngpus in zip(_as_list(self.ntasks), _as_list(self.ngpus)):
-                grids = self.grids if self.grids else [_build_grid(nnodes, ngpus)]
-                for nb in _as_list(self.blocksizes):
-                    if self.sizes is not None:
-                        ns = _as_list(self.sizes)
-                    else:
-                        ns = [
-                            _build_size(nnodes, ngpus, nb, mem_per_gpu, _parse_mem(m, mem_per_gpu)[1])
-                            for m in _as_list(self.mem)
-                        ]
-                    for n in ns:
-                        for (p, q) in grids:
-                            for bcast in _as_list(self.broadcast):
-                                spec = HplSpec(
-                                    nnodes=nnodes,
-                                    ntasks=ntasks,
-                                    ngpus=ngpus,
-                                    nthreads=self.nthreads,
-                                    n=n,
-                                    nb=nb,
-                                    p=p,
-                                    q=q,
-                                    bcast=bcast,
-                                )
-                                self._validate(spec)
-                                yield spec
+        if point['grids'] is not None:
+            point['p'], point['q'] = point['grids']
+        else:
+            point['p'], point['q'] = _build_grid(point['nnodes'], point['ngpus'])
+
+    def _guard(self, point: dict) -> str:
+        if isinstance(self.launcher.backend, (NvidiaLegacy, Nvidia)):
+            if point['ntasks'] != point['ngpus']:
+                return 'HPL GPU run needs ntasks == ngpus per node'
+        return ''
 
     def _validate(self, spec: HplSpec) -> None:
         """Per-spec validation -- GPU constraint only for now.
@@ -506,12 +498,6 @@ class HplConfig(BmtConfig):
             raise ValueError(
                 f"Requested {spec.ngpus} GPUs but only {self._gpu.count} available"
             )
-        if isinstance(self.launcher.backend, (NvidiaLegacy, Nvidia)):
-            if spec.ntasks != spec.ngpus:
-                raise ValueError(
-                    f"HPL GPU run requires ntasks == ngpus per node "
-                    f"(got ntasks={spec.ntasks}, ngpus={spec.ngpus})"
-                )
 
     def parse(self, output_path: str) -> dict[str, Any]:
         """Parse the single WC result line from one HPL output file."""
@@ -552,8 +538,8 @@ class HplConfig(BmtConfig):
     def _yaml_extra(self) -> dict:
         return {
             'mem':       self.mem,
-            'blocksize': _as_list(self.blocksizes),
-            'bcast':     _as_list(self.broadcast),
+            'nb':        _as_list(self.nb),
+            'bcast':     _as_list(self.bcast),
             'pmap':      self.pmap,
             'pfact':     self.pfact,
             'nbmin':     self.nbmin,
