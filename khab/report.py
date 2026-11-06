@@ -2,38 +2,20 @@
 from __future__ import annotations
 
 import os
-import sys
 
-from collections import defaultdict
 from statistics import mean
 from typing import Any, Literal
-
-from rich import box
-from rich.console import Console
-from rich.table import Table
 
 from cpu import CPU
 from env import module_list
 from gpu import GPU
 
 
-class _Tee:
-    """Write-through to multiple file-like objects simultaneously."""
-
-    def __init__(self, *files):
-        self._files = files
-
-    def write(self, data: str) -> None:
-        for f in self._files:
-            f.write(data)
-
-    def flush(self) -> None:
-        for f in self._files:
-            f.flush()
-
-
 def fmt(v: Any) -> str:
-    return f"{v:.1f}" if isinstance(v, float) else str(v)
+    """Floats to 4 significant digits (trailing zeros kept), whole numbers from 1000 up."""
+    if isinstance(v, float):
+        return f'{v:.0f}' if abs(v) >= 1000 else f'{v:#.4g}'
+    return str(v)
 
 
 def _to_float(v: Any) -> float | None:
@@ -58,69 +40,40 @@ def _resolve(result, header: str) -> Any:
     return result.metrics.get(header, '')
 
 
-def _make_console(file=None) -> Console:
-    return Console(file=file, no_color=True, highlight=False)
-
-
 def _is_numeric_cell(cell: str) -> bool:
-    if cell == '-':
+    if cell in ('', '-'):
         return True
-    try:
-        float(cell)
-        return True
-    except ValueError:
-        return False
+    return _to_float(cell) is not None
 
 
-def _make_result_table(headers: list[str], rows: list[list[str]], justify: list[str] | None = None) -> Table:
-    table = Table(
-        box=box.SIMPLE,
-        show_lines=False,
-        header_style=None,
-        border_style=None,
-        style=None,
-        pad_edge=True,
-    )
-    if justify is None:
-        justify = ['left'] * len(headers)
-    for header, align in zip(headers, justify):
-        table.add_column(header, justify=align, style=None, no_wrap=False)
+def _format_lines(rows: list[list[str]], right: list[bool]) -> list[str]:
+    """Rows of strings as lines, each column as wide as its widest cell."""
+    widths = [max(len(row[i]) for row in rows) for i in range(len(right))]
+    lines = []
     for row in rows:
-        table.add_row(*row)
-    return table
-
-
-def _make_grid_table(rows: list[list[str]], justify: list[str] | None = None) -> Table:
-    ncols = max((len(row) for row in rows), default=0)
-    table = Table.grid(padding=(0, 2))
-    if justify is None:
-        justify = ['left'] * ncols
-    for align in justify[:ncols]:
-        table.add_column(justify=align, style=None, no_wrap=False)
-    for row in rows:
-        table.add_row(*row)
-    return table
+        cells = [cell.rjust(w) if r else cell.ljust(w) for cell, w, r in zip(row, widths, right)]
+        lines.append('  '.join(cells).rstrip())
+    return lines
 
 
 def _label_outputs(outdir: str) -> list[list[str]]:
     return [[os.path.join(outdir, f)] for f in sorted(os.listdir(outdir))]
 
 
-def _print_info(outdir: str, cpu: CPU, gpu: GPU, console: Console) -> None:
+def _info_lines(outdir: str, cpu: CPU, gpu: GPU) -> list[str]:
     modules = module_list()
-    hw = [('host', os.uname().nodename), ('cpu', f"{cpu.sockets} x {cpu.name}")]
+    hw = [['host', os.uname().nodename], ['cpu', f"{cpu.sockets} x {cpu.name}"]]
     if gpu.count > 0:
-        hw.append(('gpu', f"{gpu.count} x {gpu.name}"))
+        hw.append(['gpu', f"{gpu.count} x {gpu.name}"])
     if modules:
-        hw.append(('env', modules))
+        hw.append(['env', modules])
 
-    console.print()
-    console.print('[info]', markup=False)
-    console.print(_make_grid_table([[k, v] for k, v in hw]))
-    console.print()
-    console.print('[outputs]', markup=False)
-    console.print(_make_grid_table(_label_outputs(outdir)))
-    console.print()
+    lines = ['', '[info]']
+    lines += _format_lines(hw, [False, False])
+    lines += ['', '[outputs]']
+    lines += _format_lines(_label_outputs(outdir), [False])
+    lines += ['']
+    return lines
 
 
 def _make_data_row(row: list, n_keys: int, show_keys: bool, idx: str) -> list[str]:
@@ -128,57 +81,43 @@ def _make_data_row(row: list, n_keys: int, show_keys: bool, idx: str) -> list[st
 
     show_keys=True  — first repeat: all key columns shown.
     show_keys=False — subsequent repeats: key columns blank.
-    idx             — repeat index string ("1", "2", …) or "avg".
-    All cells are pre-formatted as strings (numbers to 1 d.p.).
+    idx             — repeat index string ("1", "2", …).
     """
     key_cells = [fmt(row[i]) for i in range(n_keys)] if show_keys else [''] * n_keys
     metric_cells = [fmt(row[i]) for i in range(n_keys, len(row))]
     return key_cells + [idx] + metric_cells
 
 
-def _make_avg_row(grp: list, n_keys: int, n_metrics: int) -> list[str]:
-    avg_cells = [''] * n_keys + ['<#>']
-    # failed runs stay in the table but not in the average
-    ok = [(r, row) for r, row in grp if not r.status.startswith('FAILED')]
-    for i in range(n_keys, n_keys + n_metrics):
-        vals = [_to_float(row[i]) for _, row in ok]
+def _make_summary_rows(grp: list, headers: list[str], n_keys: int) -> list[list[str]]:
+    """Mean over the runs that did not fail; status shows ok/total."""
+    # failed runs stay in the table but not in the summary
+    ok = [row for r, row in grp if not r.status.startswith('FAILED')]
+    mean_cells = [''] * n_keys + ['mean']
+    for i in range(n_keys, len(headers)):
+        if headers[i] == 'status':
+            mean_cells.append(f'{len(ok)}/{len(grp)}')
+            continue
+        vals = [_to_float(row[i]) for row in ok]
         numeric = [v for v in vals if v is not None]
-        avg_cells.append(fmt(mean(numeric)) if numeric else '')
-    avg_cells.append(fmt(mean(r.walltime for r, _ in ok)) if ok else '')
-    return avg_cells
-
-
-def _infer_colalign(first_row: list[str], n_keys: int) -> list[str]:
-    """Infer per-column alignment from the first data row."""
-    result = []
-    for i, cell in enumerate(first_row):
-        if i == n_keys:
-            result.append('center')
-        elif _is_numeric_cell(cell):
-            result.append('right')
-        else:
-            result.append('left')
-    return result
+        mean_cells.append(fmt(mean(numeric)) if numeric else '')
+    return [mean_cells]
 
 
 def _apply_header_aliases(headers: list[str], aliases: dict[str, str]) -> list[str]:
     return [aliases.get(h, h) for h in headers]
 
 
-def _print_table(col_headers: list[str], table_rows: list[list[str]], n_keys: int, console: Console) -> None:
-    """Print the main report table using Rich's neutral ASCII table."""
+def _table_lines(headers: list[str], table_rows: list[list[str]], n_keys: int) -> list[str]:
+    """Header, rule and rows: numeric columns right, text columns left, # right."""
     if not table_rows:
-        return
-    colalign = _infer_colalign(table_rows[0], n_keys)
-    console.print(_make_result_table(col_headers, table_rows, colalign))
+        return []
+    right = [i == n_keys or all(_is_numeric_cell(row[i]) for row in table_rows) for i in range(len(headers))]
+    lines = _format_lines([headers] + table_rows, right)
+    widths = [max(len(row[i]) for row in [headers] + table_rows) for i in range(len(headers))]
+    return [lines[0], '  '.join('-' * w for w in widths)] + lines[1:]
 
 
-def _print_legend(
-    col_headers: list[str],
-    aliases: dict[str, str],
-    notes: dict[str, str],
-    console: Console,
-) -> None:
+def _legend_lines(col_headers: list[str], aliases: dict[str, str], notes: dict[str, str]) -> list[str]:
     active = []
     for header in col_headers:
         alias = aliases.get(header)
@@ -187,11 +126,9 @@ def _print_legend(
             active.append([alias, note])
 
     if not active:
-        return
+        return []
 
-    console.print()
-    console.print('[legend]', markup=False)
-    console.print(_make_grid_table([['key', 'value'], *active], ['left', 'left']))
+    return ['', '[legend]'] + _format_lines([['key', 'value'], *active], [False, False])
 
 
 def _build_table(
@@ -200,20 +137,23 @@ def _build_table(
     key_headers: list[str],
     metric_headers: list[str],
 ) -> tuple[list[str], list[list[str]], int]:
-    grouped: dict[str, list] = defaultdict(list)
+    # repeats of one configuration share a spec; extra_env is not part of spec equality
+    grouped: dict[tuple, list] = {}
     for r, row in zip(results, rows):
-        grouped[r.output.rsplit('.', 1)[0]].append((r, row))
+        key = (r.spec, tuple(sorted(r.spec.extra_env.items())))
+        grouped.setdefault(key, []).append((r, row))
 
     n_keys = len(key_headers)
-    n_metrics = len(metric_headers)
     col_headers = key_headers + ['#'] + metric_headers + ['walltime (s)']
+    # headers aligned with the row cells (no '#' column in a row)
+    row_headers = key_headers + metric_headers + ['walltime (s)']
 
     table_rows = []
-    for _, grp in grouped.items():
+    for grp in grouped.values():
         for i, (_, row) in enumerate(grp):
             table_rows.append(_make_data_row(row, n_keys, show_keys=(i == 0), idx=str(i + 1)))
         if len(grp) > 1:
-            table_rows.append(_make_avg_row(grp, n_keys, n_metrics))
+            table_rows += _make_summary_rows(grp, row_headers, n_keys)
 
     return col_headers, table_rows, n_keys
 
@@ -253,6 +193,8 @@ def write_results(results: list, path: str) -> None:
             f.write('  '.join(cell.ljust(w) for cell, w in zip(row, widths)).rstrip() + '\n')
 
 
+
+
 def report(
     results: list,
     sort: bool = False,
@@ -279,21 +221,18 @@ def report(
     outdir = os.path.dirname(results[0].output)
     report_path = os.path.join(outdir, 'report.txt')
 
+    lines = _info_lines(outdir=outdir, cpu=config_ref._cpu, gpu=config_ref._gpu)
+
+    col_headers, table_rows, n_keys = _build_table(results, rows, key_headers, metric_headers)
+    display_headers = _apply_header_aliases(col_headers, header_aliases)
+
+    lines += ['[result]']
+    lines += _table_lines(display_headers, table_rows, n_keys)
+    lines += _legend_lines(col_headers, header_aliases, header_notes)
+    lines += ['']
+
+    # plain text, no terminal width: wide tables are never cut
+    text = '\n'.join(lines) + '\n'
+    print(text, end='')
     with open(report_path, 'w') as f:
-        out = _Tee(sys.stdout, f)
-        console = _make_console(file=out)
-
-        _print_info(
-            outdir=outdir,
-            cpu=config_ref._cpu,
-            gpu=config_ref._gpu,
-            console=console,
-        )
-
-        col_headers, table_rows, n_keys = _build_table(results, rows, key_headers, metric_headers)
-        display_headers = _apply_header_aliases(col_headers, header_aliases)
-
-        console.print('[result]', markup=False)
-        _print_table(display_headers, table_rows, n_keys, console=console)
-        _print_legend(col_headers, header_aliases, header_notes, console=console)
-        console.print()
+        f.write(text)
