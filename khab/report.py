@@ -33,9 +33,19 @@ class _Tee:
 
 
 def fmt(v: Any) -> str:
-    if isinstance(v, int) and v == 0:
-        return '-'
     return f"{v:.1f}" if isinstance(v, float) else str(v)
+
+
+def _to_float(v: Any) -> float | None:
+    """Return v as a float, or None for text such as PASSED."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
 
 
 def _resolve(result, header: str) -> Any:
@@ -127,8 +137,8 @@ def _make_data_row(row: list, n_keys: int, show_keys: bool, idx: str) -> list[st
 def _make_avg_row(grp: list, n_keys: int, n_metrics: int) -> list[str]:
     avg_cells = [''] * n_keys + ['<#>']
     for i in range(n_keys, n_keys + n_metrics):
-        vals = [row[i] for _, row in grp]
-        numeric = [float(v) for v in vals if isinstance(v, (int, float)) or (isinstance(v, str) and v)]
+        vals = [_to_float(row[i]) for _, row in grp]
+        numeric = [v for v in vals if v is not None]
         avg_cells.append(fmt(mean(numeric)) if numeric else '')
     avg_cells.append(fmt(mean(r.walltime for r, _ in grp)))
     return avg_cells
@@ -221,8 +231,11 @@ def report(
     all_headers = key_headers + metric_headers
     rows = [[_resolve(r, h) for h in all_headers] + [r.walltime] for r in results]
 
+    # sort results and rows together so each row keeps its own result
     if sort:
-        rows = sorted(rows, key=lambda x: float(x[-1]), reverse=(order == '>'))
+        pairs = sorted(zip(results, rows), key=lambda p: float(p[1][-1]), reverse=(order == '>'))
+        results = [r for r, _ in pairs]
+        rows = [row for _, row in pairs]
 
     outdir = os.path.dirname(results[0].output)
     report_path = os.path.join(outdir, 'report.txt')
