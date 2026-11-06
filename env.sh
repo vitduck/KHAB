@@ -2,7 +2,7 @@
 
 _KHAB_SCRIPT="${BASH_SOURCE[0]}"
 
-_KHAB_ROOT="$(cd "$(dirname "${_KHAB_SCRIPT}")" && pwd)"
+_KHAB_ROOT="$(builtin cd "$(dirname "${_KHAB_SCRIPT}")" > /dev/null && pwd)"
 
 export PYTHONPATH="${_KHAB_ROOT}/khab:${_KHAB_ROOT}/khab/benchmarks:${PYTHONPATH}"
 
