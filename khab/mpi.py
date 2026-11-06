@@ -38,19 +38,17 @@ class MPI(ABC):
     def build_cmd(self, spec) -> list:
         """Return the launcher command as a list of logical tokens.
 
-        Env vars come first as K=V tokens, which sys_cmd turns into the
-        process environment. Each other element is one logical token — flag
-        and value may be grouped (e.g. ['--host', 'node1:4']) so fmt_cmd
-        renders them together.
+        Each element is one logical token — flag and value may be grouped
+        (e.g. ['--host', 'node1:4']) so fmt_cmd renders them together.
         """
-        env = [f'{key}={value}' for key, value in self._env(spec).items()]
-        return env + [self.launcher] + self._options(spec) + self.extra
+        return [self.launcher] + self._options(spec) + self.extra
+
+    def run_env(self, spec) -> dict[str, str]:
+        """Env vars this launcher needs; benchmark() applies them with spec.env."""
+        return dict(self.env)
 
     def _hosts(self, spec) -> list[str]:
         return self.hostlist[:spec.nnodes]
-
-    def _env(self, spec) -> dict[str, str]:
-        return {**spec.env, **self.env}
 
     @abstractmethod
     def _options(self, spec) -> list:
@@ -94,9 +92,9 @@ class OpenMPI(MPI):
         for key, value in self.mca.items():
             cmd += [['--mca', key, str(value)]]
 
-        # Environment, not forwarded to remote nodes without -x
-        for key, value in self._env(spec).items():
-            cmd += [['-x', f'{key}={value}']]
+        # Environment, not forwarded to remote nodes without -x (value taken from mpirun's env)
+        for key in {**spec.env, **self.run_env(spec)}:
+            cmd += [['-x', key]]
 
         # Verbosity
         if self.verbose:
@@ -121,14 +119,14 @@ class IntelMPI(MPI):
     pin_domain: str = 'omp'
     pin_cell:   str = 'core'
 
-    def _env(self, spec) -> dict[str, str]:
+    def run_env(self, spec) -> dict[str, str]:
         env = {'I_MPI_PIN': '1' if self.pin else '0'}
         if self.pin:
             env['I_MPI_PIN_DOMAIN'] = self.pin_domain
             env['I_MPI_PIN_CELL'] = self.pin_cell
         if self.verbose:
             env['I_MPI_DEBUG'] = '4'
-        return {**spec.env, **env, **self.env}
+        return {**env, **self.env}
 
     def _options(self, spec) -> list:
         return [

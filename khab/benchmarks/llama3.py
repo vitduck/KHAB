@@ -773,7 +773,7 @@ class LlamaThroughputConfig(LlamaConfig):
 
     def _output_path(self, spec: LlamaSpec, n: int, outdir: str) -> str:
         tag = (
-            f'LLAMA3-{self.host}-throughput'
+            f'LLAMA3-{self._node(spec)}-throughput'
             f'-n{spec.nnodes}'
             f'-pp{spec.pp}-tp{spec.tp}'
             f'-isl{spec.input_mean}-osl{spec.output_mean}-req{spec.num_requests}'
@@ -807,7 +807,7 @@ class LlamaLatencyConfig(LlamaConfig):
 
     def _output_path(self, spec: LlamaSpec, n: int, outdir: str) -> str:
         tag = (
-            f'LLAMA3-{self.host}-latency'
+            f'LLAMA3-{self._node(spec)}-latency'
             f'-n{spec.nnodes}'
             f'-pp{spec.pp}-tp{spec.tp}'
             f'-isl{spec.input_mean}-osl{spec.output_mean}-req{spec.num_requests}'

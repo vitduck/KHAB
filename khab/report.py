@@ -49,7 +49,9 @@ def _to_float(v: Any) -> float | None:
 
 
 def _resolve(result, header: str) -> Any:
-    """Resolve a header name to a value from spec fields then metrics."""
+    """Resolve a header name to a value from status, spec fields then metrics."""
+    if header == 'status':
+        return result.status
     spec = result.spec
     if hasattr(spec, header):
         return getattr(spec, header)
@@ -136,11 +138,13 @@ def _make_data_row(row: list, n_keys: int, show_keys: bool, idx: str) -> list[st
 
 def _make_avg_row(grp: list, n_keys: int, n_metrics: int) -> list[str]:
     avg_cells = [''] * n_keys + ['<#>']
+    # failed runs stay in the table but not in the average
+    ok = [(r, row) for r, row in grp if not r.status.startswith('FAILED')]
     for i in range(n_keys, n_keys + n_metrics):
-        vals = [_to_float(row[i]) for _, row in grp]
+        vals = [_to_float(row[i]) for _, row in ok]
         numeric = [v for v in vals if v is not None]
         avg_cells.append(fmt(mean(numeric)) if numeric else '')
-    avg_cells.append(fmt(mean(r.walltime for r, _ in grp)))
+    avg_cells.append(fmt(mean(r.walltime for r, _ in ok)) if ok else '')
     return avg_cells
 
 
@@ -214,6 +218,41 @@ def _build_table(
     return col_headers, table_rows, n_keys
 
 
+def _plain_header(header: str) -> str:
+    """'copy (GB/s)' -> 'copy_GBs', 'walltime (s)' -> 'walltime_s'"""
+    return header.replace(' (', '_').replace(')', '').replace('/', '').replace(' ', '_')
+
+
+def _plain_value(v: Any) -> str:
+    if isinstance(v, float):
+        return f'{v:.6g}'
+    text = str(v).replace(' ', '_')
+    return text if text else 'NA'
+
+
+def write_results(results: list, path: str) -> None:
+    """Write one whitespace-aligned row per run (every repeat, failed runs included)."""
+    if not results:
+        return
+
+    config = results[0].config
+    keys = config.key_headers
+    metrics = config.metric_headers
+    headers = [_plain_header(h) for h in keys + ['repeat'] + metrics + ['status', 'walltime (s)', 'node', 'partition', 'output']]
+
+    rows = []
+    for r in results:
+        repeat = r.output.rsplit('.', 1)[-1]
+        values = [_resolve(r, h) for h in keys] + [repeat] + [_resolve(r, h) for h in metrics]
+        values += [r.status, r.walltime, config._node(r.spec), config.partition, os.path.basename(r.output)]
+        rows.append([_plain_value(v) for v in values])
+
+    widths = [max(len(row[i]) for row in [headers] + rows) for i in range(len(headers))]
+    with open(path, 'w') as f:
+        for row in [headers] + rows:
+            f.write('  '.join(cell.ljust(w) for cell, w in zip(row, widths)).rstrip() + '\n')
+
+
 def report(
     results: list,
     sort: bool = False,
@@ -224,7 +263,7 @@ def report(
 
     config_ref = results[0].config
     key_headers = config_ref.key_headers
-    metric_headers = config_ref.metric_headers
+    metric_headers = config_ref.metric_headers + ['status']
     header_aliases = getattr(config_ref, 'header_aliases', {}) or {}
     header_notes = getattr(config_ref, 'header_notes', {}) or {}
 

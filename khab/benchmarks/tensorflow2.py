@@ -65,6 +65,9 @@ class TensorFlow2Launcher(Launcher):
     _cpu: Any = field(init=False, default=None, repr=False)
     _tf_log_level: int = field(init=False, default=3, repr=False)
 
+    def run_env(self, spec: TensorFlow2Spec) -> dict[str, str]:
+        return self.mpi.run_env(spec)
+
     def build_cmd(self, spec: TensorFlow2Spec) -> list[list[str]]:
         if self._cpu:
             self.mpi.map = self._build_numa(spec)
@@ -237,7 +240,7 @@ class TensorFlow2Config(BmtConfig):
 
     def _output_path(self, spec: TensorFlow2Spec, n: int, outdir: str) -> str:
         tag = (
-            f"TF2-{self.host}"
+            f"TF2-{self._node(spec)}"
             f"-n{spec.nnodes}"
             f"-t{spec.ntasks}"
             f"-o{spec.nthreads}"

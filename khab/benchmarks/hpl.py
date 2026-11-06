@@ -232,6 +232,9 @@ class HplLauncher(Launcher):
         mpi_block = self.mpi.build_cmd(spec)
         return [mpi_block] + self.backend.hpl_cmd(spec, dat_path)
 
+    def run_env(self, spec: HplSpec) -> dict[str, str]:
+        return self.mpi.run_env(spec)
+
     def _write_dat(self, spec: HplSpec) -> str:
         """Write HPL.dat to outdir with the same stem as the output file.
 
@@ -239,7 +242,7 @@ class HplLauncher(Launcher):
         CpuHPL still writes HPL.dat in the working directory (deferred).
         """
         cfg      = self._config
-        out_path = cfg._output_path(spec, 1, cfg.outdir)                    # stem only -- repeat index irrelevant
+        out_path = cfg._output_path(spec, 1, cfg.rundir)                    # stem only -- repeat index irrelevant
         dat_path = re.sub(r'\.out\.\d+$', '.dat', out_path)    # replace .out.N suffix
 
         dat = f"""\
@@ -533,7 +536,7 @@ class HplConfig(BmtConfig):
 
     def _output_path(self, spec: HplSpec, n: int, outdir: str) -> str:
         tag = (
-            f"HPL-{self.host}"
+            f"HPL-{self._node(spec)}"
             f"-n{spec.nnodes}"
             f"-t{spec.ntasks}"
             f"-o{spec.nthreads}"

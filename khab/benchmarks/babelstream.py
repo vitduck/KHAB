@@ -19,6 +19,13 @@ class BabelStreamSpec(RunSpec):
     size: int = 2**25
     ntimes: int = 100
 
+    @property
+    def env(self) -> dict[str, str]:
+        # the binary picks its GPU with --device, so no CUDA_VISIBLE_DEVICES;
+        # OMP_NUM_THREADS only when asked for (OpenMP models)
+        base = {'OMP_NUM_THREADS': str(self.nthreads)} if self.nthreads else {}
+        return {**base, **self.extra_env}
+
 
 @dataclass
 class BabelStreamLauncher(Launcher):
@@ -86,9 +93,8 @@ class BabelStreamConfig(BmtConfig):
             yield spec
 
     def _output_path(self, spec: BabelStreamSpec, n: int, outdir: str) -> str:
-        partition = os.environ.get('SLURM_JOB_PARTITION', self.host)
         model = self.model.upper() if self.model else self._gpu.name.upper()
-        tag = f"{self.name}-{partition}-{model}-device_{spec.device}-size_{spec.size}"
+        tag = f"{self.name}-{self._node(spec)}-{model}-device_{spec.device}-size_{spec.size}"
         return os.path.join(outdir, f"{tag}.out.{n}")
 
     def parse(self, output_path: str) -> dict[str, Any]:

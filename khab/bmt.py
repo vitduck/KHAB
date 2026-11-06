@@ -11,15 +11,16 @@ from dataclasses import dataclass, field
 from socket import gethostname
 from typing import Any, ClassVar, Iterator
 
+from ClusterShell.NodeSet import NodeSet
 from cpu import CPU
 from gpu import GPU
 from launcher import Launcher
-from report import report
+from report import report, write_results
 from rich.console import Console, Group
 from rich.live import Live
 from rich.progress import Progress, ProgressColumn, Task, TextColumn
 from rich.text import Text
-from util import fmt_cmd, sys_cmd
+from util import err_path, fmt_cmd, sys_cmd
 
 __all__ = [
     'RunSpec', 'BmtResult', 'BmtConfig',
@@ -59,6 +60,7 @@ class BmtResult:
     walltime: float
     config: Any = field(default=None, repr=False)
     metrics: dict[str, Any] = field(default_factory=dict)
+    status: str = 'PASSED'
 
 @dataclass
 class BmtConfig:
@@ -78,10 +80,13 @@ class BmtConfig:
     nthreads: int | list[int] = 0
 
     launcher: Launcher = field(default_factory=Launcher)
-    host: str = field(default_factory=lambda: os.environ.get('SLURM_JOB_PARTITION') or gethostname())
+    partition: str = field(default_factory=lambda: os.environ.get('SLURM_JOB_PARTITION', 'NA'))
 
     _cpu: CPU = field(init=False, repr=False)
     _gpu: GPU = field(init=False, repr=False)
+
+    # outdir/<YYYYmmdd_HHMMSS>: one per config, so a rerun never mixes with old files
+    rundir: str = field(init=False, default='', repr=False)
 
     def __post_init__(self):
         self._cpu = CPU()
@@ -90,11 +95,11 @@ class BmtConfig:
         self._cpu.info()
         self._gpu.info()
 
-        self.outdir = os.path.join(
+        self.rundir = os.path.join(
             self.outdir,
-            datetime.datetime.now().strftime("%Y%m%d_%H:%M:%S"),
+            datetime.datetime.now().strftime("%Y%m%d_%H%M%S"),
         )
-        os.makedirs(self.outdir, exist_ok=True)
+        os.makedirs(self.rundir, exist_ok=True)
 
         self._resolve_defaults()
 
@@ -164,6 +169,14 @@ class BmtConfig:
     def parse(self, output_path: str) -> dict[str, Any]:
         return {}
 
+    def validate(self, output_path: str) -> str:
+        """Check the run's own validation after a zero exit code.
+
+        Return 'PASSED', 'FAILED' or 'WARN' (optionally 'WARN:<reason>').
+        Override in subclasses (e.g. STREAM 'Solution Validates').
+        """
+        return 'PASSED'
+
     def _pre_run(self, spec: RunSpec, n: int, output_path: str) -> None:
         """Pre-run hook called just before each repeat. Override in subclasses
         for benchmark-specific setup (e.g. writing INCAR for VASP).
@@ -174,9 +187,16 @@ class BmtConfig:
         benchmark-specific archiving (e.g. copying OUTCAR, OSZICAR for VASP).
         """
 
+    def _node(self, spec: RunSpec) -> str:
+        """Node(s) the run uses: short hostname, or folded SLURM_NODELIST head for multi-node runs."""
+        if spec.nnodes <= 1:
+            return gethostname().split('.')[0]
+        nodes = list(NodeSet(os.environ.get('SLURM_NODELIST', gethostname().split('.')[0])))
+        return str(NodeSet.fromlist(nodes[:spec.nnodes]))
+
     def _output_path(self, spec: RunSpec, n: int, outdir: str) -> str:
         tag = f"n{spec.nnodes}_t{spec.ntasks}_c{spec.nthreads}_g{spec.ngpus}"
-        return os.path.join(outdir, f"{self.name}_{tag}.out.{n}")
+        return os.path.join(outdir, f"{self.name}-{self._node(spec)}-{tag}.out.{n}")
 
 _console = Console(stderr=True, no_color=True, highlight=False)
 
@@ -203,8 +223,17 @@ def _make_progress() -> Progress:
         console=_console,
     )
 
-def _render_status(progress: Progress, command: str = '', output: str = '') -> Group:
+def _fmt_env(env: dict[str, str]) -> str:
+    return '\n'.join(f'{key}={value}' for key, value in env.items())
+
+def _render_status(progress: Progress, command: str = '', output: str = '', env: str = '') -> Group:
     blocks = [progress]
+    if env:
+        blocks.extend([
+            Text(''),
+            Text('[env]'),
+            Text(env),
+        ])
     if command:
         blocks.extend([
             Text(''),
@@ -223,7 +252,7 @@ def _failure_message(rc: int, output_path: str, command: str) -> str:
     return (
         f'Command failed with exit code {rc}.\n\n'
         f'stdout: {output_path}\n'
-        f'stderr: {output_path}.err\n\n'
+        f'stderr: {err_path(output_path)}\n\n'
         f'Inspect the stderr file for runtime error details.'
     )
 
@@ -266,39 +295,53 @@ def _run(
             progress.advance(task)
             live.update(_render_status(progress, command, output_path))
 
-def benchmark(config: BmtConfig, repeats: int = 1, desc: str = None) -> list[BmtResult]:
+def benchmark(config: BmtConfig, repeats: int = 1, desc: str = None, stop_on_error: bool = False) -> list[BmtResult]:
     """Run a benchmark sweep, collecting timed results.
 
+    Every run gives one result with a status: 'FAILED(rc=N)' for a non-zero
+    exit code, otherwise what config.validate() returns. Failed runs are
+    recorded and the sweep goes on.
+
     Args:
-        config:  BmtConfig instance defining the sweep.
-        repeats: number of times to repeat each spec.
-        desc:    progress bar label; defaults to 'name (variant)'.
+        config:        BmtConfig instance defining the sweep.
+        repeats:       number of times to repeat each spec.
+        desc:          progress bar label; defaults to 'name (variant)'.
+        stop_on_error: raise on the first non-zero exit code instead.
     """
     results: list[BmtResult] = []
     specs = list(config)
     total = len(specs) * repeats
 
-    outdir = config.outdir
+    outdir = config.rundir
     if not os.access(outdir, os.W_OK):
         raise PermissionError(f"Output directory not writable: {outdir}")
+
+    config.to_yaml(os.path.join(outdir, 'config.yaml'))
 
     if desc is None:
         desc = f'{config.name} ({config.variant})' if config.variant else config.name
 
     def _work(spec):
         cmd = config.launcher.build_cmd(spec)
+        # env for the run only, never written to os.environ
+        env = {**spec.env, **config.launcher.run_env(spec)}
         for n in range(1, repeats + 1):
             output_path = config._output_path(spec, n, outdir)
-            live.update(_render_status(progress, fmt_cmd(cmd), output_path))
+            live.update(_render_status(progress, fmt_cmd(cmd), output_path, _fmt_env(env)))
 
             config._pre_run(spec, n, output_path)
             start = time.perf_counter()
-            rc = sys_cmd(cmd, output_path)
+            rc = sys_cmd(cmd, output_path, env=env)
             walltime = time.perf_counter() - start
 
             if rc != 0:
-                live.update(_render_status(progress, fmt_cmd(cmd), output_path))
-                raise RuntimeError(_failure_message(rc, output_path, fmt_cmd(cmd)))
+                live.update(_render_status(progress, fmt_cmd(cmd), output_path, _fmt_env(env)))
+                if stop_on_error:
+                    raise RuntimeError(_failure_message(rc, output_path, fmt_cmd(cmd)))
+                live.console.print(_failure_message(rc, output_path, fmt_cmd(cmd)) + '\n')
+                status = f'FAILED(rc={rc})'
+            else:
+                status = config.validate(output_path)
 
             results.append(BmtResult(
                 spec=spec,
@@ -306,10 +349,11 @@ def benchmark(config: BmtConfig, repeats: int = 1, desc: str = None) -> list[Bmt
                 walltime=walltime,
                 config=config,
                 metrics=config.parse(output_path),
+                status=status,
             ))
             config._post_run(spec, n, output_path)
             progress.advance(task)
-            live.update(_render_status(progress, fmt_cmd(cmd), output_path))
+            live.update(_render_status(progress, fmt_cmd(cmd), output_path, _fmt_env(env)))
 
             if n < repeats:
                 time.sleep(5)
@@ -325,5 +369,7 @@ def benchmark(config: BmtConfig, repeats: int = 1, desc: str = None) -> list[Bmt
     ) as live:
         for spec in specs:
             _work(spec)
+
+    write_results(results, os.path.join(outdir, 'results.txt'))
 
     return results

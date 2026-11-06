@@ -20,9 +20,7 @@ class StreamSpec(RunSpec):
 @dataclass
 class StreamLauncher(Launcher):
     def build_cmd(self, spec: StreamSpec) -> list[list[str]]:
-        os.environ.update(spec.env)
-        env = [f'{k}={v}' for k, v in spec.env.items()]
-        return [[*env, self.bin]]
+        return [[self.bin]]
 
 
 @dataclass
@@ -80,8 +78,7 @@ class StreamConfig(BmtConfig):
             yield spec
 
     def _output_path(self, spec: StreamSpec, n: int, outdir: str) -> str:
-        partition = os.environ.get("SLURM_JOB_PARTITION", self.host)
-        tag = f"{self.name}-{partition}-place_{spec.place}-bind_{spec.bind}-omp_{spec.nthreads}"
+        tag = f"{self.name}-{self._node(spec)}-place_{spec.place}-bind_{spec.bind}-omp_{spec.nthreads}"
         return os.path.join(outdir, f"{tag}.out.{n}")
 
     def parse(self, output_path: str) -> dict[str, Any]:

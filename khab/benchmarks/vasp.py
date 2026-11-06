@@ -89,6 +89,9 @@ class VaspLauncher(Launcher):
     def build_cmd(self, spec: VaspSpec) -> list[list[str]]:
         return [self.mpi.build_cmd(spec), [self.bin]]
 
+    def run_env(self, spec: VaspSpec) -> dict[str, str]:
+        return self.mpi.run_env(spec)
+
 
 # ---------------------------------------------------------------------------
 # Config
@@ -155,7 +158,7 @@ class VaspConfig(BmtConfig):
 
     def _output_path(self, spec: VaspSpec, n: int, outdir: str) -> str:
         tag = (
-            f"VASP-{self.host}"
+            f"VASP-{self._node(spec)}"
             f"-n{spec.nnodes}"
             f"-t{spec.ntasks}"
             f"-o{spec.nthreads}"

@@ -44,10 +44,20 @@ def _extract_env_prefix(flat: list[str]) -> tuple[dict[str, str], list[str]]:
     return env, flat[i:]
 
 
-def sys_cmd(cmd: Command, output: Optional[str] = None) -> int:
+def err_path(output: str) -> str:
+    """stderr file for an output file: X.out.N -> X.err.N, anything else -> output.err"""
+    stem, sep, n = output.rpartition('.out.')
+    if sep and n.isdigit():
+        return f'{stem}.err.{n}'
+    return f'{output}.err'
+
+
+def sys_cmd(cmd: Command, output: Optional[str] = None, env: Optional[dict[str, str]] = None) -> int:
+    """Run cmd; env (and any leading K=V tokens) is added to this process's env for the run only."""
     flat = _flatten_cmd(cmd)
     env_prefix, flat = _extract_env_prefix(flat)
-    env = {**os.environ, **env_prefix} if env_prefix else None
+    extra = {**(env or {}), **env_prefix}
+    env = {**os.environ, **extra} if extra else None
 
     if output is None:
         process = subprocess.Popen(
@@ -59,8 +69,8 @@ def sys_cmd(cmd: Command, output: Optional[str] = None) -> int:
         )
         return process.wait()
 
-    stderr_tmp = f'{output}.err.tmp'
-    stderr_path = f'{output}.err'
+    stderr_path = err_path(output)
+    stderr_tmp = f'{stderr_path}.tmp'
 
     try:
         with open(output, 'w', buffering=1) as out, \
