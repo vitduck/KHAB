@@ -6,7 +6,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
-from affinity import Affinity, GNU
+from affinity import Affinity, OMP
 from bmt import BmtConfig, Launcher, RunSpec, _as_list
 
 
@@ -31,7 +31,7 @@ class StreamConfig(BmtConfig):
     key_headers: list = field(default_factory=lambda: ["omp", "place", "bind", "nthreads"])
     metric_headers: list = field(default_factory=lambda: ["copy (GB/s)", "scale (GB/s)", "add (GB/s)", "triad (GB/s)"])
 
-    omp: Affinity = field(default_factory=GNU)
+    omp: Affinity = field(default_factory=OMP)
     bind: str | list[str] = field(default_factory=list)
     place: str | list[str] = field(default_factory=list)
     launcher: Launcher = field(default_factory=StreamLauncher)

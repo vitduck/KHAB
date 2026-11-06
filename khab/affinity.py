@@ -28,8 +28,8 @@ class Affinity(ABC):
         pass
 
 @dataclass
-class GNU(Affinity):
-    name: ClassVar[str] = 'GNU'
+class OMP(Affinity):
+    name: ClassVar[str] = 'OMP'
 
     mapped_place: dict = field(default_factory=lambda: {
         'core': 'cores', 'cores': 'cores',
@@ -37,7 +37,7 @@ class GNU(Affinity):
     })
     mapped_bind: dict = field(default_factory=lambda: {
         'close': 'close', 'spread': 'spread',
-        'none': 'false', 'false': 'false',
+        'true': 'true', 'none': 'false', 'false': 'false',
     })
 
     place: str = 'cores'
@@ -50,8 +50,8 @@ class GNU(Affinity):
         }
 
 @dataclass
-class Intel(Affinity):
-    name: ClassVar[str] = 'Intel'
+class KMP(Affinity):
+    name: ClassVar[str] = 'KMP'
 
     mapped_place: dict = field(default_factory=lambda: {
         'core': 'core', 'cores': 'core',

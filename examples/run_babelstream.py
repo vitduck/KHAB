@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 
-from affinity import GNU
+from affinity import OMP
 
 from bmt import benchmark, report
 from env import module_purge, module_load, module_list

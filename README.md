@@ -28,7 +28,7 @@ KHAB/
 │   ├── gpu.py                 # GPU info 
 │   ├── mpi.py                 # MPI abstract class and launcher 
 │   ├── launcher.py            # Abstract bmt launcher base class
-│   ├── affinity.py            # OpenMP affinity presets (GNU, Intel)
+│   ├── affinity.py            # OpenMP affinity presets (OMP_*, KMP_AFFINITY)
 │   ├── env.py                 # Module load/unload helpers
 │   ├── util.py                # Helper utilities 
 │   ├── report.py              # Output format and progress bar 
@@ -90,7 +90,7 @@ Compiler and array size choices play a crucial role in archive optimal bandwidth
 ```python
 #!/usr/bin/env python
 
-from affinity import GNU
+from affinity import OMP
 
 from bmt import benchmark, report
 from env import module_purge, module_load, module_list
@@ -130,7 +130,7 @@ BabelStream itself supports many backends (CUDA, HIP, SYCL, OpenMP, Kokkos, RAJA
 ```python
 #!/usr/bin/env python
 
-from affinity import GNU
+from affinity import OMP
 
 from bmt import benchmark, report
 from env import module_purge, module_load, module_list
