@@ -147,8 +147,11 @@ class Slurm(MPI):
     overlap      — if true, adds --overlap (step shares CPUs with other steps)
     verbose      — if true, prefixes --cpu-bind with 'verbose,'
 
-    --cpus-per-task is always set from nthreads: srun does not inherit it
-    from the allocation, and without it OpenMP threads share one core.
+    --cpus-per-task is set from nthreads when nthreads > 0: srun does not
+    inherit it from the allocation, and without it OpenMP threads share one
+    core. With nthreads 0 (e.g. GPU HPL) it is left out, so each task may use
+    every CPU of the allocation; --cpus-per-task 1 would confine the whole
+    step to ntasks CPUs.
     """
 
     launcher: ClassVar[str] = 'srun'
@@ -163,8 +166,11 @@ class Slurm(MPI):
         cmd = [
             ['--nodes', str(spec.nnodes)],
             ['--ntasks-per-node', str(spec.ntasks)],
-            ['--cpus-per-task', str(max(1, spec.nthreads))],
         ]
+
+        # Threads
+        if spec.nthreads:
+            cmd += [['--cpus-per-task', str(spec.nthreads)]]
 
         # Bind
         if self.cpu_bind:
