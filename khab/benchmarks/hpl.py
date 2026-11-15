@@ -65,6 +65,10 @@ class Backend(ABC):
     def _build_blocksize(self) -> int:
         """Return the hardware-tuned default NB."""
 
+    def run_env(self, spec: HplSpec) -> dict[str, str]:
+        """Env vars the backend needs; HplLauncher merges them under the MPI ones."""
+        return {}
+
     def _validate_config(self) -> None:
         """Config-level validation hook -- called by HplConfig._validate_config().
 
@@ -139,35 +143,47 @@ class NvidiaLegacy(Backend):
 
 
 # ---------------------------------------------------------------------------
-# Nvidia -- NGC v24.09  (A100, H100, H200, GH200)
+# Nvidia -- NGC v24.09 and later  (A100, H100, H200, GH200)
 # ---------------------------------------------------------------------------
 
 @dataclass
 class Nvidia(Backend):
-    """NVIDIA NGC v24.09 HPL container -- targets A/H-generation GPUs.
+    """NVIDIA NGC HPL container, v24.09 and later -- targets A/H-generation GPUs.
 
     ngc is the path to the NGC container image (.sif).
     bin is unused (empty).
+
+    Each rank runs in its own container. hpl.sh binds rank i to the cores
+    (--cpu-affinity, numactl --physcpubind) and memory (--mem-affinity,
+    numactl --membind) of the NUMA node closest to GPU i.
     """
 
     ngc: str = ''
 
+    def run_env(self, spec: HplSpec) -> dict[str, str]:
+        # one container per rank: with apptainer without setuid each rank is in its
+        # own user namespace, so UCX posix shared memory cannot open the peers'
+        # /proc/<pid>/fd links (mm_posix.c Permission denied)
+        return {'UCX_POSIX_USE_PROC_LINK': 'n'}
+
     def _validate_config(self) -> None:
         if not self.ngc:
-            raise ValueError("NvidiaLegacy requires ngc= container image path")
+            raise ValueError("Nvidia requires ngc= container image path")
 
     def hpl_cmd(self, spec: HplSpec, dat_path: str) -> list[list[str]]:
         selected     = list(range(spec.ngpus))
-        cpu_affinity = ':'.join(str(n) for n in self.gpu.affinity(gpu_ids=selected))
+        numa         = self.gpu.affinity(gpu_ids=selected)
+        cpu_affinity = ':'.join(self.cpu.cpulist(n) for n in numa)
+        mem_affinity = ':'.join(str(n) for n in numa)
         gpu_affinity = ':'.join(str(i) for i in selected)
 
-        singularity = ['singularity', 'run', '--nv', self.ngc]
+        singularity = ['singularity', 'exec', '--nv', self.ngc]
 
         wrapper = [
             '/workspace/hpl.sh',
             ['--dat', dat_path],
             ['--cpu-affinity', cpu_affinity],
-            ['--mem-affinity', cpu_affinity],
+            ['--mem-affinity', mem_affinity],
             ['--gpu-affinity', gpu_affinity],
         ]
 
@@ -234,7 +250,7 @@ class HplLauncher(Launcher):
         return [mpi_block] + self.backend.hpl_cmd(spec, dat_path)
 
     def run_env(self, spec: HplSpec) -> dict[str, str]:
-        return self.mpi.run_env(spec)
+        return {**self.backend.run_env(spec), **self.mpi.run_env(spec)}
 
     def _write_dat(self, spec: HplSpec) -> str:
         """Write HPL.dat to outdir with the same stem as the output file.
@@ -363,8 +379,11 @@ class HplConfig(BmtConfig):
     ...     ),
     ... )
 
-    Example -- GPU run, explicit N sweep
-    ------------------------------------
+    Example -- GPU run, explicit N sweep, srun with Slurm's PMIx
+    ------------------------------------------------------------
+    Use this when the host mpirun is not the container's MPI version
+    (e.g. host Open MPI 5, container Open MPI 4).
+
     >>> config = HplConfig(
     ...     outdir='./output',
     ...     nnodes=1,
@@ -372,8 +391,12 @@ class HplConfig(BmtConfig):
     ...     ngpus=4,
     ...     sizes=[130944, 185000],   # required: one of mem or sizes
     ...     launcher=HplLauncher(
-    ...         mpi=OpenMPI(hostlist=['node1']),
-    ...         backend=Nvidia(ngc='hpc-benchmarks_24.09.sif'),
+    ...         mpi=Slurm(
+    ...             plugin='pmix',
+    ...             cpu_bind='none',            # hpl.sh binds each rank with numactl
+    ...             extra=['--gres=gpu:4'],     # all GPUs visible, so GPU i stays next to NUMA node i
+    ...         ),
+    ...         backend=Nvidia(ngc='hpc-benchmarks_25.04.sif'),
     ...     ),
     ... )
 
@@ -556,12 +579,16 @@ class HplConfig(BmtConfig):
         return {}
 
     def validate(self, output_path: str) -> str:
-        """PASSED only if there are residual checks and every one says PASSED."""
+        """PASSED only if there are residual checks and every one says PASSED.
+
+        A check is a '||Ax-b||' line with a PASSED or FAILED verdict; NVIDIA's
+        HPL also prints '||Ax-b||_oo . . . = <value>' lines without one.
+        """
         checks = []
         try:
             with open(output_path) as fh:
                 for line in fh:
-                    if line.startswith('||Ax-b||'):
+                    if line.startswith('||Ax-b||') and ('PASSED' in line or 'FAILED' in line):
                         checks.append('PASSED' in line)
         except FileNotFoundError:
             pass
