@@ -47,6 +47,11 @@ class CPU(Device):
         except Exception as e:
             log.warning("CPU memory detection failed: %s", e)
 
+    def cpulist(self, node: int) -> str:
+        """Return the CPUs of one NUMA node as the kernel lists them (e.g. '0-71')."""
+        with open(f'/sys/devices/system/node/node{node}/cpulist') as f:
+            return f.read().strip()
+
     def _meminfo(self) -> int:
         total = 0
         for node in glob.glob('/sys/devices/system/node/node[0-9]*'):
