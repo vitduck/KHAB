@@ -16,6 +16,7 @@ from ClusterShell.NodeSet import NodeSet
 from cpu import CPU
 from gpu import GPU
 from launcher import Launcher
+from plot import plot_power
 from power import SOURCES as POWER_SOURCES, Power
 from report import report, write_power, write_results
 from rich.console import Console, Group
@@ -428,6 +429,9 @@ def benchmark(config: BmtConfig, repeats: int = 1, desc: str = None, stop_on_err
             rc = sys_cmd(cmd, output_path, env=env)
             walltime = time.perf_counter() - start
             power = meter.stop() if meter is not None else {}
+            # plot the power trace next to it, skipped without matplotlib
+            if os.path.isfile(f'{output_path}.power.csv'):
+                plot_power(f'{output_path}.power.csv')
 
             if rc != 0:
                 live.update(_render_status(progress, fmt_cmd(cmd), output_path, _fmt_env(env)))
