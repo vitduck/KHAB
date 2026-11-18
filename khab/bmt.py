@@ -96,6 +96,8 @@ class BmtConfig:
 
     # average power of the local node from energy counters: 'nvml', 'cray' or None
     power: str | None = 'nvml'
+    # seconds between instantaneous power samples written to <output>.power.csv; None: averages only
+    power_interval: float | None = None
 
     _cpu: CPU = field(init=False, repr=False)
     _gpu: GPU = field(init=False, repr=False)
@@ -125,6 +127,8 @@ class BmtConfig:
 
         if self.power is not None and self.power not in POWER_SOURCES:
             raise ValueError(f"power must be one of {POWER_SOURCES} or None, not {self.power!r}")
+        if self.power_interval is not None and self.power_interval <= 0:
+            raise ValueError(f"power_interval must be positive or None, not {self.power_interval!r}")
 
         self._validate_bin()
         self._validate_config()
@@ -227,6 +231,7 @@ class BmtConfig:
             'ngpus': self.ngpus,
             'nthreads': self.nthreads,
             'power': self.power,
+            'power_interval': self.power_interval,
         }
 
         data.update(self._yaml_extra())
@@ -418,7 +423,7 @@ def benchmark(config: BmtConfig, repeats: int = 1, desc: str = None, stop_on_err
 
             config._pre_run(spec, n, output_path)
             if meter is not None:
-                meter.start()
+                meter.start(trace=f'{output_path}.power.csv')
             start = time.perf_counter()
             rc = sys_cmd(cmd, output_path, env=env)
             walltime = time.perf_counter() - start
@@ -450,7 +455,7 @@ def benchmark(config: BmtConfig, repeats: int = 1, desc: str = None, stop_on_err
                 time.sleep(5)
 
     # power is read on this node only, before and after each run
-    meter = Power(config.power) if config.power is not None else None
+    meter = Power(config.power, config.power_interval) if config.power is not None else None
 
     progress = _make_progress()
     task = progress.add_task(desc, total=total)
