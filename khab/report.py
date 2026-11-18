@@ -193,6 +193,46 @@ def write_results(results: list, path: str) -> None:
             f.write('  '.join(cell.ljust(w) for cell, w in zip(row, widths)).rstrip() + '\n')
 
 
+CPU_NOTE = {
+    'nvml': 'cpu<i>_W = module - GPU (Grace, LPDDR5X and SysIO of the superchip)',
+    'cray': 'cpu<i>_W = pm_counters cpu<i>_energy, lower than the nvml value (module - GPU) on the same load',
+}
+
+
+def write_power(results: list, path: str, source: str, node: str) -> bool:
+    """Write average power per counter, one row per run, as write_results.
+
+    Returns False and writes nothing when no run has power values.
+    """
+    cols = []
+    for r in results:
+        for c in r.power:
+            if c not in cols:
+                cols.append(c)
+    if not cols:
+        return False
+
+    keys = results[0].config.key_headers
+    # cpu columns differ by source, marked with * and explained in the header
+    marked = [_plain_header(c) + ('*' if c.startswith('cpu') else '') for c in cols]
+    headers = [_plain_header(h) for h in keys + ['repeat']] + marked + ['output']
+
+    rows = []
+    for r in results:
+        repeat = r.output.rsplit('.', 1)[-1]
+        power = [round(r.power[c], 1) if r.power.get(c) is not None else 'NA' for c in cols]
+        values = [_resolve(r, h) for h in keys] + [repeat] + power + [os.path.basename(r.output)]
+        rows.append([_plain_value(v) for v in values])
+
+    widths = [max(len(row[i]) for row in [headers] + rows) for i in range(len(headers))]
+    with open(path, 'w') as f:
+        f.write(f'# source {source}, node {node}, average power from energy counters read before and after each run\n')
+        f.write(f'# * {CPU_NOTE[source]}\n')
+        for row in [headers] + rows:
+            f.write('  '.join(cell.ljust(w) for cell, w in zip(row, widths)).rstrip() + '\n')
+    return True
+
+
 
 
 def report(

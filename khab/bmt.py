@@ -16,7 +16,8 @@ from ClusterShell.NodeSet import NodeSet
 from cpu import CPU
 from gpu import GPU
 from launcher import Launcher
-from report import report, write_results
+from power import SOURCES as POWER_SOURCES, Power
+from report import report, write_power, write_results
 from rich.console import Console, Group
 from rich.live import Live
 from rich.progress import Progress, ProgressColumn, Task, TextColumn
@@ -65,6 +66,7 @@ class BmtResult:
     config: Any = field(default=None, repr=False)
     metrics: dict[str, Any] = field(default_factory=dict)
     status: str = 'PASSED'
+    power: dict[str, Any] = field(default_factory=dict)
 
 @dataclass
 class BmtConfig:
@@ -92,6 +94,9 @@ class BmtConfig:
     launcher: Launcher = field(default_factory=Launcher)
     partition: str = field(default_factory=lambda: os.environ.get('SLURM_JOB_PARTITION', 'NA'))
 
+    # average power of the local node from energy counters: 'nvml', 'cray' or None
+    power: str | None = 'nvml'
+
     _cpu: CPU = field(init=False, repr=False)
     _gpu: GPU = field(init=False, repr=False)
 
@@ -117,6 +122,9 @@ class BmtConfig:
         self._resolve_defaults()
 
         self.launcher.bin = self.bin
+
+        if self.power is not None and self.power not in POWER_SOURCES:
+            raise ValueError(f"power must be one of {POWER_SOURCES} or None, not {self.power!r}")
 
         self._validate_bin()
         self._validate_config()
@@ -218,6 +226,7 @@ class BmtConfig:
             'ntasks': self.ntasks,
             'ngpus': self.ngpus,
             'nthreads': self.nthreads,
+            'power': self.power,
         }
 
         data.update(self._yaml_extra())
@@ -408,9 +417,12 @@ def benchmark(config: BmtConfig, repeats: int = 1, desc: str = None, stop_on_err
             live.update(_render_status(progress, fmt_cmd(cmd), output_path, _fmt_env(env)))
 
             config._pre_run(spec, n, output_path)
+            if meter is not None:
+                meter.start()
             start = time.perf_counter()
             rc = sys_cmd(cmd, output_path, env=env)
             walltime = time.perf_counter() - start
+            power = meter.stop() if meter is not None else {}
 
             if rc != 0:
                 live.update(_render_status(progress, fmt_cmd(cmd), output_path, _fmt_env(env)))
@@ -428,6 +440,7 @@ def benchmark(config: BmtConfig, repeats: int = 1, desc: str = None, stop_on_err
                 config=config,
                 metrics=config.parse(output_path),
                 status=status,
+                power=power,
             ))
             config._post_run(spec, n, output_path)
             progress.advance(task)
@@ -435,6 +448,9 @@ def benchmark(config: BmtConfig, repeats: int = 1, desc: str = None, stop_on_err
 
             if n < repeats:
                 time.sleep(5)
+
+    # power is read on this node only, before and after each run
+    meter = Power(config.power) if config.power is not None else None
 
     progress = _make_progress()
     task = progress.add_task(desc, total=total)
@@ -449,5 +465,9 @@ def benchmark(config: BmtConfig, repeats: int = 1, desc: str = None, stop_on_err
             _work(spec)
 
     write_results(results, os.path.join(outdir, 'results.txt'))
+    if meter is not None:
+        node = gethostname().split('.')[0]
+        if not write_power(results, os.path.join(outdir, 'power.txt'), config.power, node):
+            _console.print(f'power: no {config.power} counters on {node}, no power.txt')
 
     return results
