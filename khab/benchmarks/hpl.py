@@ -46,10 +46,16 @@ class Backend(ABC):
 
     Subclasses declare whichever path field they need:
       - bin  -- bare binary path (CpuHPL, AmdCPU, IntelCPU, ...)
-      - ngc  -- NGC/ROCm container image path (NvidiaLegacy, Nvidia, AmdGPU, ...)
+      - ngc  -- NGC/ROCm container image path (NvidiaLegacy, Nvidia, NvidiaCPU, ...)
+
+    device says what HPL computes on, independent of how it is launched:
+      - 'cpu' -- threads = cores // ntasks, N from CPU memory, P <= Q
+      - 'gpu' -- one rank per GPU, N from GPU memory, P >= Q
 
     Device discovery objects (cpu, gpu) are injected by HplConfig after init.
     """
+
+    device: ClassVar[str] = 'cpu'
 
     bin: str = ''  # bare binary path; empty for container-based backends
 
@@ -68,6 +74,13 @@ class Backend(ABC):
     def run_env(self, spec: HplSpec) -> dict[str, str]:
         """Env vars the backend needs; HplLauncher merges them under the MPI ones."""
         return {}
+
+    def pre_run(self, dat_path: str) -> None:
+        """Called before each repeat with this spec's HPL.dat path."""
+
+    def guard(self, point: dict) -> str:
+        """Reason to skip a sweep point, '' to keep it."""
+        return ''
 
     def _validate_config(self) -> None:
         """Config-level validation hook -- called by HplConfig._validate_config().
@@ -94,8 +107,12 @@ class CpuHPL(Backend):
             raise ValueError("CpuHPL requires bin= path to the xhpl binary")
 
     def hpl_cmd(self, spec: HplSpec, dat_path: str) -> list[list[str]]:
-        # netlib xhpl takes no dat argument; HplConfig._pre_run copies it to ./HPL.dat
+        # netlib xhpl takes no dat argument; pre_run copies it to ./HPL.dat
         return [[self.bin]]
+
+    def pre_run(self, dat_path: str) -> None:
+        """netlib xhpl reads only ./HPL.dat: copy this spec's dat there."""
+        shutil.copyfile(dat_path, 'HPL.dat')
 
     def _build_blocksize(self) -> int:
         return 232
@@ -113,6 +130,8 @@ class NvidiaLegacy(Backend):
     ngc is the path to the NGC container image (.sif).
     bin is unused (empty).
     """
+
+    device: ClassVar[str] = 'gpu'
 
     ngc: str = ''
 
@@ -143,19 +162,18 @@ class NvidiaLegacy(Backend):
 
 
 # ---------------------------------------------------------------------------
-# Nvidia -- NGC v24.09 and later  (A100, H100, H200, GH200)
+# Ngc -- NGC HPC Benchmarks container v24.09 and later, one container per rank
 # ---------------------------------------------------------------------------
 
 @dataclass
-class Nvidia(Backend):
-    """NVIDIA NGC HPL container, v24.09 and later -- targets A/H-generation GPUs.
+class Ngc(Backend):
+    """Shared part of the NGC HPC Benchmarks backends (Nvidia, NvidiaCPU).
 
     ngc is the path to the NGC container image (.sif).
     bin is unused (empty).
 
-    Each rank runs in its own container. hpl.sh binds rank i to the cores
-    (--cpu-affinity, numactl --physcpubind) and memory (--mem-affinity,
-    numactl --membind) of the NUMA node closest to GPU i.
+    Each rank runs in its own container; the image's wrapper binds the rank
+    with numactl (--cpu-affinity, --mem-affinity).
     """
 
     ngc: str = ''
@@ -168,7 +186,26 @@ class Nvidia(Backend):
 
     def _validate_config(self) -> None:
         if not self.ngc:
-            raise ValueError("Nvidia requires ngc= container image path")
+            raise ValueError(f"{type(self).__name__} requires ngc= container image path")
+
+    def _container(self, nv: bool) -> list[str]:
+        return ['singularity', 'exec'] + (['--nv'] if nv else []) + [self.ngc]
+
+
+# ---------------------------------------------------------------------------
+# Nvidia -- NGC v24.09 and later  (A100, H100, H200, GH200)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Nvidia(Ngc):
+    """NVIDIA NGC HPL container, v24.09 and later -- targets A/H-generation GPUs.
+
+    hpl.sh binds rank i to the cores (--cpu-affinity, numactl --physcpubind)
+    and memory (--mem-affinity, numactl --membind) of the NUMA node closest
+    to GPU i.
+    """
+
+    device: ClassVar[str] = 'gpu'
 
     def hpl_cmd(self, spec: HplSpec, dat_path: str) -> list[list[str]]:
         selected     = list(range(spec.ngpus))
@@ -177,7 +214,7 @@ class Nvidia(Backend):
         mem_affinity = ':'.join(str(n) for n in numa)
         gpu_affinity = ':'.join(str(i) for i in selected)
 
-        singularity = ['singularity', 'exec', '--nv', self.ngc]
+        singularity = self._container(nv=True)
 
         wrapper = [
             '/workspace/hpl.sh',
@@ -200,6 +237,47 @@ class Nvidia(Backend):
             return 1024
         else:
             return 256
+
+
+# ---------------------------------------------------------------------------
+# NvidiaCPU -- CPU HPL of the NGC container (Grace, NVPL)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class NvidiaCPU(Ngc):
+    """CPU HPL in the NGC HPC Benchmarks image (Grace, NVPL BLAS), no GPU.
+
+    hpl-aarch64.sh binds each rank with numactl to nthreads contiguous cores
+    of one NUMA node and sets OMP_NUM_THREADS from that range. Ranks are
+    spread evenly over the NUMA nodes (CPU.ranges).
+    """
+
+    device: ClassVar[str] = 'cpu'
+
+    wrapper: str = '/workspace/hpl-linux-aarch64/hpl-aarch64.sh'
+
+    def guard(self, point: dict) -> str:
+        try:
+            self.cpu.ranges(point['ntasks'], point['nthreads'])
+        except ValueError as e:
+            return str(e)
+        return ''
+
+    def hpl_cmd(self, spec: HplSpec, dat_path: str) -> list[list[str]]:
+        cpu_affinity, mem_affinity = self.cpu.ranges(spec.ntasks, spec.nthreads)
+
+        wrapper = [
+            self.wrapper,
+            ['--dat', dat_path],
+            ['--cpu-affinity', cpu_affinity],
+            ['--mem-affinity', mem_affinity],
+        ]
+
+        return [self._container(nv=False), wrapper]
+
+    def _build_blocksize(self) -> int:
+        # NB of NVIDIA's Grace sample HPL.dat files
+        return 448
 
 
 # ---------------------------------------------------------------------------
@@ -513,7 +591,7 @@ class HplConfig(BmtConfig):
 
         One HPL.dat is written per spec -- single WR/WC result line per output file.
         """
-        cpu_run = isinstance(self.launcher.backend, CpuHPL)
+        cpu_run = self.launcher.backend.device == 'cpu'
         if cpu_run and not point['nthreads']:
             point['nthreads'] = max(1, self._cpu.cores // point['ntasks'])
 
@@ -533,17 +611,18 @@ class HplConfig(BmtConfig):
             point['p'], point['q'] = _build_grid(point['nnodes'] * point['ntasks'], not cpu_run)
 
     def _guard(self, point: dict) -> str:
-        if isinstance(self.launcher.backend, (NvidiaLegacy, Nvidia)):
+        backend = self.launcher.backend
+        if backend.device == 'gpu':
             if point['ntasks'] != point['ngpus']:
                 return 'HPL GPU run needs ntasks == ngpus per node'
-        if isinstance(self.launcher.backend, CpuHPL):
+        if backend.device == 'cpu':
             if point['ntasks'] * point['nthreads'] > self._cpu.cores:
                 return f'ntasks x nthreads exceeds {self._cpu.cores} cores per node'
         if point['p'] * point['q'] != point['nnodes'] * point['ntasks']:
             return 'P x Q must equal nnodes x ntasks'
         if point['n'] <= 0:
             return 'N is 0 (no memory detected for mem=)'
-        return ''
+        return backend.guard(point)
 
     def _validate(self, spec: HplSpec) -> None:
         """Per-spec validation -- GPU constraint only for now.
@@ -597,10 +676,9 @@ class HplConfig(BmtConfig):
         return 'FAILED'
 
     def _pre_run(self, spec: HplSpec, n: int, output_path: str) -> None:
-        """netlib xhpl reads only ./HPL.dat: copy this spec's dat there."""
-        if isinstance(self.launcher.backend, CpuHPL):
-            dat_path = re.sub(r'\.out\.\d+$', '.dat', output_path)
-            shutil.copyfile(dat_path, 'HPL.dat')
+        """Hand this spec's HPL.dat to the backend (CpuHPL copies it to ./HPL.dat)."""
+        dat_path = re.sub(r'\.out\.\d+$', '.dat', output_path)
+        self.launcher.backend.pre_run(dat_path)
 
     def _output_path(self, spec: HplSpec, n: int, outdir: str) -> str:
         tag = (

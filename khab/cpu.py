@@ -52,6 +52,39 @@ class CPU(Device):
         with open(f'/sys/devices/system/node/node{node}/cpulist') as f:
             return f.read().strip()
 
+    def numa_cpus(self) -> list[tuple[int, list[int]]]:
+        """Return (node, CPUs) for each NUMA node with CPUs this process may run on."""
+        allowed = os.sched_getaffinity(0)
+        nodes = []
+        for path in glob.glob('/sys/devices/system/node/node[0-9]*'):
+            node = int(os.path.basename(path)[4:])
+            cpus = [c for c in _parse_cpulist(self.cpulist(node)) if c in allowed]
+            if cpus:
+                nodes.append((node, sorted(cpus)))
+        return sorted(nodes)
+
+    def ranges(self, ntasks: int, nthreads: int) -> tuple[str, str]:
+        """Return per-rank CPU ranges and NUMA nodes as colon lists ('0-3:4-7:...', '0:0:...').
+
+        Ranks are spread evenly over the NUMA nodes, block by block, and each
+        rank gets nthreads contiguous CPUs inside one node.
+        """
+        nodes = self.numa_cpus()
+        if not nodes or ntasks % len(nodes):
+            raise ValueError(f'{ntasks} ranks do not spread evenly over {len(nodes)} NUMA nodes')
+        per_node = ntasks // len(nodes)
+        cpus, mems = [], []
+        for node, node_cpus in nodes:
+            if per_node * nthreads > len(node_cpus):
+                raise ValueError(f'{per_node} x {nthreads} threads exceed the {len(node_cpus)} CPUs of NUMA node {node}')
+            for r in range(per_node):
+                chunk = node_cpus[r * nthreads:(r + 1) * nthreads]
+                if chunk[-1] - chunk[0] != len(chunk) - 1:
+                    raise ValueError(f'CPUs {chunk[0]}-{chunk[-1]} of NUMA node {node} are not contiguous')
+                cpus.append(f'{chunk[0]}-{chunk[-1]}')
+                mems.append(str(node))
+        return ':'.join(cpus), ':'.join(mems)
+
     def _meminfo(self) -> int:
         total = 0
         for node in glob.glob('/sys/devices/system/node/node[0-9]*'):
@@ -87,3 +120,17 @@ class CPU(Device):
             self.name, self.vendor, self.cores, self.threads, self.sockets, self.numa,
             int(self.memory / 1024**3)
         )
+
+
+def _parse_cpulist(text: str) -> list[int]:
+    """'0-3,8,10-11' -> [0, 1, 2, 3, 8, 10, 11]"""
+    cpus = []
+    for part in text.split(','):
+        if not part:
+            continue
+        if '-' in part:
+            lo, hi = part.split('-')
+            cpus += range(int(lo), int(hi) + 1)
+        else:
+            cpus.append(int(part))
+    return cpus
